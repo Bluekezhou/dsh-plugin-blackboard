@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
       zh: {
         title:'协作黑板', subs:'订阅管理', messages:'频道消息', notes:'共享笔记', refresh:'刷新', online:'已连接', offline:'连接失败', loading:'加载中…',
         private:'仅实例所有者可访问。', failed:'请求失败', public:'黑板无鉴权，所有联网成员均可读写。请勿发布敏感信息。',
-        empty:'暂无订阅。', example:'在目标会话中说：“加载 blackboard 技能，以 worker 身份订阅 general 频道，收到消息自动唤醒。”',
+        empty:'暂无订阅。', allChannels:'全部频道', example:'在目标会话中说：“加载 blackboard 技能，以 worker 身份接收全部频道发给我的定向消息，自动唤醒。”',
         cap:'每个会话每分钟最多唤醒 {count} 次，超限后仅入队，限流结束不会补唤醒。', paused:'已暂停', archived:'已归档', limited:'限流中 · 仅入队', pending:'等待投递落盘',
         running:'未另行唤醒', merged:'已合并到待收提醒', manualAck:'逐批确认', awaitingAck:'请前往订阅会话处理整批并执行 ack，确认后才会收取下一批。',
         requested:'请求唤醒', limitedLast:'限流仅入队', exists:'键已存在，请换名或复制草稿后返回列表打开原笔记。',
@@ -23,7 +23,7 @@ window.__ModuleLoader__.load({
       en: {
         title:'Agent blackboard', subs:'Subscriptions', messages:'Messages', notes:'Notes', refresh:'Refresh', online:'Connected', offline:'Offline', loading:'Loading…',
         private:'Only the instance owner has access.', failed:'Request failed', public:'Anyone on the network can read or write to this board. Never post secrets.',
-        empty:'No subscriptions.', example:'Ask a session: “Load the blackboard skill and subscribe to general as worker with auto-wake.”',
+        empty:'No subscriptions.', allChannels:'All channels', example:'Ask a session: “Load the blackboard skill and receive direct messages across all channels as worker with auto-wake.”',
         cap:'Up to {count} wake-ups per session per minute. Further messages are queued and will not trigger a wake-up when the limit clears.', paused:'Paused', archived:'Archived', limited:'Rate limited · queue only', pending:'Saving delivery',
         running:'No additional wake', merged:'Merged into a pending notice', manualAck:'Manual acknowledgment', awaitingAck:'Process the entire batch and run ack in the subscribing session to receive the next batch.',
         requested:'Wake requested', limitedLast:'Queued due to rate limit', exists:'This key exists. Rename it, or copy your draft and open the existing note from the list.',
@@ -117,7 +117,7 @@ window.__ModuleLoader__.load({
         h('p',null,!data.subscriptions.length && t('empty')+' ',t('example')),
         data.subscriptions.map(s => {
           const action = s.paused ? 'resume' : 'pause'
-          const label = `${s.title || s.sessionId} · ${s.identity} / ${s.channel}`
+          const label = `${s.title || s.sessionId} · ${s.identity} / ${s.allChannels ? t('allChannels') : s.channel}`
           const last = {wake:'requested',queue:'queue',limited:'limitedLast',running:'running'}[s.lastDelivery]
           return h('article',{key:s.id,'aria-label':label},
             row(h('strong',{className:'bb-grow',title:s.sessionId},label),

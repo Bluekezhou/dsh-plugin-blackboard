@@ -22,11 +22,14 @@ export function selectPage(row, page) {
   let prev = row.next
   const messages = []
   for (const m of page.messages) {
-    if (!seq(m.seq) || m.seq <= prev || m.seq > page.next || m.channel !== row.channel || typeof m.from !== 'string') throw Error('Invalid blackboard sequence or channel')
+    const validChannel = row.allChannels ? typeof m.channel === 'string' && namePattern.test(m.channel) : m.channel === row.channel
+    if (!seq(m.seq) || m.seq <= prev || m.seq > page.next || !validChannel || typeof m.from !== 'string') throw Error('Invalid blackboard sequence or channel')
     prev = m.seq
     if (m.from === row.identity || (m.to == null ? !row.broadcast : m.to !== row.identity)) continue
     if ((row.from && row.from !== m.from) || (row.replyTo && row.replyTo !== m.reply_to)) continue
-    messages.push({ seq: m.seq, from: namePattern.test(m.from) ? m.from : '?' })
+    const ref = { seq: m.seq, from: namePattern.test(m.from) ? m.from : '?' }
+    if (row.allChannels) ref.channel = m.channel
+    messages.push(ref)
     if (row.once) return { messages, next: m.seq }
   }
   return { messages, next: page.next }
@@ -79,8 +82,8 @@ export class Listener {
     return Object.values(this.state.rows).filter(r => !sessionId || r.sessionId === sessionId).map(r => this.view(r))
   }
   async control(sessionId, args, signal) {
-    const { action, id, channel = 'general', identity = this.state.identities[sessionId], since,
-      broadcast = true, once = false, manualAck = false, from, replyTo, delivery = 'wake' } = args
+    const { action, id, allChannels = false, identity = this.state.identities[sessionId], since,
+      broadcast = !allChannels, once = false, manualAck = false, from, replyTo, delivery = 'wake' } = args
     if (action === 'list') return { identity, subscriptions: this.list(sessionId), wakeLimit }
     if (action === 'bind') {
       this.save({ identities: { ...this.state.identities, [sessionId]: label(identity) } })
@@ -102,7 +105,10 @@ export class Listener {
     }
     if (action !== 'subscribe') return this.manage(id, action, sessionId)
     if (!identity) throw Error('Supply identity for the first subscription or bind it first.')
-    label(channel); label(identity)
+    if (typeof allChannels !== 'boolean' || (allChannels && (args.channel !== undefined || broadcast !== false)))
+      throw Error('allChannels must be boolean. For allChannels:true omit channel and use direct messages only (broadcast:false).')
+    const channel = allChannels ? undefined : label(args.channel === undefined ? 'general' : args.channel)
+    label(identity)
     if (from !== undefined) label(from)
     if (!['wake','queue'].includes(delivery) || typeof broadcast !== 'boolean' || typeof once !== 'boolean' || typeof manualAck !== 'boolean' ||
       (replyTo !== undefined && (!seq(replyTo) || !replyTo))) throw Error('Invalid subscription options')
@@ -114,7 +120,7 @@ export class Listener {
     signal?.throwIfAborted()
     if (!seq(next)) throw Error('Invalid starting cursor')
     if (find() || this.archived(sessionId) || this.list(sessionId).length >= 16) throw Error('Duplicate, archived or subscription limit reached. List subscriptions.')
-    const row = { id: randomUUID(), sessionId, identity, channel, next, delivery, broadcast, from, replyTo, once, manualAck, paused: false }
+    const row = { id: randomUUID(), sessionId, identity, channel, allChannels, next, delivery, broadcast, from, replyTo, once, manualAck, paused: false }
     this.put(row, { identities: { ...this.state.identities, [sessionId]: this.state.identities[sessionId] ?? identity } })
     this.restart(row.id)
     return { subscription: this.view(row) }
@@ -170,7 +176,9 @@ export class Listener {
   }
   async poll(row, signal) {
     const read = (since, wait, limit) => this.board.request('/messages', { signal, timeout: 60000,
-      query: { channel: row.channel, since, to: row.identity, not_from: row.identity, wait, limit } })
+      // Older servers ignore direct_only; selectPage still checks every recipient.
+      query: { channel: row.channel, since, to: row.identity, not_from: row.identity,
+        direct_only: row.broadcast === false ? 1 : undefined, wait, limit } })
     const start = Date.now()
     let { messages, next } = selectPage(row, await read(row.next, 45, 8))
     signal.throwIfAborted()
@@ -211,7 +219,7 @@ export class Listener {
       // Old checkpoints stored a body-bearing notice. Recover only its references.
       const messages = pending.messages ?? JSON.parse(pending.text.slice(pending.text.indexOf('\n') + 1)).messages
         .map(({ seq, from }) => ({ seq, from: namePattern.test(from) ? from : '?' }))
-      const batch = { id, channel: row.channel, identity: row.identity, messages, manualAck: row.manualAck || undefined }
+      const batch = { id, channel: row.channel, allChannels: row.allChannels || undefined, identity: row.identity, messages, manualAck: row.manualAck || undefined }
       const recent = this.recent(sessionId)
       lastDelivery = row.delivery === 'queue' ? 'queue' : target.status === 'running' || this.waking.has(target) ? 'running'
         : recent.length < wakeLimit ? 'wake' : 'limited'

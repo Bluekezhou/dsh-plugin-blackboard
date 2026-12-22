@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-blackboard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "engines": { "dsh": "^0.3.0-rc.1" },
   "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
