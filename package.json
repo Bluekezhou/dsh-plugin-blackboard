@@ -1,0 +1,14 @@
+{
+  "name": "dsh-plugin-blackboard",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": { "dsh": "^0.3.0-rc.1" },
+  "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
+  "files": ["index.js", "listener.js", "board.js", "client.js", "locale", "icon.svg", "cordis.patch.yml"],
+  "scripts": { "test": "node --test" },
+  "peerDependencies": { "@deepseek-ai/dsh-typert-protocol": "^0.3.0-rc.1", "@deepseek-ai/dsh-tools": "^0.3.0-rc.1" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-plugin-manager"] }
+  }
+}

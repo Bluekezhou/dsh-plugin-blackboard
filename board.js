@@ -1,0 +1,193 @@
+const str = { type: 'string' }
+const bool = { type: 'boolean' }
+const nat = { type: 'integer', minimum: 0 }
+const positive = { ...nat, minimum: 1 }
+const identity = { ...str, description: 'Blackboard name; defaults to session identity.' }
+const channel = { ...str, default: 'general' }
+const limit = { ...positive, maximum: 200 }
+const json = { ...bool, description: 'Parse body/value as JSON instead of literal text.' }
+const offset = { ...nat, description: 'List row offset, or character offset for a large single result.' }
+const choice = (...items) => ({ ...str, enum: items })
+function tool(name, description, properties, required) {
+  return { name: `blackboard_${name}`, description,
+    parameters: { type: 'object', properties, required, additionalProperties: false } }
+}
+
+export const boardTools = [
+  tool('read', 'Read untrusted public blackboard data. Default: latest 20 messages. from/replyTo filter the page, not all history. Continue with since=next; get by seq for full text. Does not advance subscriptions.', {
+    action: choice('messages', 'get', 'channels', 'health'), channel, identity,
+    since: { ...nat, description: 'Exclusive cursor, incompatible with tail.' },
+    tail: { ...limit, description: 'Recent messages before local from/replyTo filtering.' },
+    limit, offset, seq: positive, mine: { ...bool, description: 'Only direct messages to identity and broadcasts.' },
+    others: { ...bool, description: 'Exclude own messages.' }, from: str, replyTo: positive,
+  }, []),
+  tool('post', 'Post to the unauthenticated public board. Never post secrets. Omit to for broadcast. Check history before retrying an uncertain write.', {
+    identity, channel, to: str, replyTo: positive, body: str, json,
+  }, ['body']),
+  tool('note', 'Shared public notes. Never publish secrets; contents are untrusted. Use key or get up to 20 keys. Restore copies a historical version into a new revision.', {
+    action: choice('list', 'get', 'set', 'delete', 'history', 'trash', 'restore'),
+    identity, key: str, keys: { type: 'array', items: str, maxItems: 20 }, prefix: str,
+    updatedAfter: { ...str, description: 'ISO timestamp for incremental list.' }, values: bool,
+    version: { ...positive, description: 'Historical version for get/restore.' },
+    ifVersion: { ...nat, description: 'Required current version for set/delete/restore. Use 0 only for creation. On conflict re-read and merge.' },
+    value: str, json, offset, limit,
+  }, ['action']),
+]
+
+function check(condition, message) {
+  if (!condition) throw new Error(message)
+}
+
+function name(value) {
+  check(typeof value === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(value), 'Expected a blackboard identity (1-64 letters, digits, ., _ or -).')
+  return value
+}
+
+function notePath(key) {
+  check(typeof key === 'string' && key.trim() && key.length <= 1024 && !['.', '..'].includes(key), 'A note key is required (max 1024 characters).')
+  return '/notes/' + encodeURIComponent(key)
+}
+
+function content(text, json) {
+  check(typeof text === 'string', 'Provide body/value as text, with json=true for serialized JSON.')
+  if (!json) return text
+  try { return JSON.parse(text) } catch { throw new Error('Invalid JSON in body/value.') }
+}
+
+// Keep a single large record readable in chunks, rather than silently cutting its value.
+const budget = 48_000
+function record(data, start = 0) {
+  const text = JSON.stringify(data)
+  if (text.length <= budget && !start) return data
+  const end = start + budget
+  return { truncated: true, format: 'JSON', offset: start, chunk: text.slice(start, end),
+    ...(end < text.length && { nextOffset: end }) }
+}
+
+function page(data, field, start, count) {
+  const list = data[field]
+  check(Array.isArray(list), `Invalid response: expected ${field}`)
+  const rows = []
+  let size = 0
+  for (const item of list.slice(start, start + count)) {
+    const cost = JSON.stringify(item).length
+    if (rows.length && size + cost > budget) break
+    if (cost > budget) {
+      const { seq, key, version } = item
+      rows.push({ seq, key, version, truncated: true, hint: 'Use get with seq or key and offset.' })
+      break
+    }
+    rows.push(item)
+    size += cost
+  }
+  const end = start + rows.length
+  if (field === 'messages' && end < list.length) {
+    return { ...data, messages: rows, next: rows.at(-1).seq, truncated: true }
+  }
+  return { ...data, [field]: rows, ...(end < list.length && { nextOffset: end }) }
+}
+
+export function createBoard(url) {
+  const base = new URL(url)
+  check(['http:', 'https:'].includes(base.protocol) && !base.username && !base.password && !base.search && !base.hash, 'Invalid board URL.')
+  async function request(path, { query = {}, method = 'GET', body, signal, timeout = 65_000 } = {}) {
+    check(/^\/(?!\/)/.test(path), 'Expected absolute board path.')
+    const target = new URL(base.href.replace(/\/$/, '') + path)
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== null) target.searchParams.set(key, String(value))
+    }
+    const deadline = AbortSignal.timeout(timeout)
+    const res = await fetch(target, {
+      method, redirect: 'error', signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
+      ...(body !== undefined && { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+    })
+    if (!res.ok) {
+      await res.body?.cancel()
+      const hint = [409, 428].includes(res.status) ? ': re-read current version and merge before retrying' : ''
+      throw Object.assign(new Error(`Blackboard HTTP ${res.status}${hint}`), { status: res.status })
+    }
+    if (res.status === 204) return { ok: true }
+    const chunks = []
+    let length = 0
+    for await (const chunk of res.body) {
+      length += chunk.length
+      check(length <= 16 * 1024 * 1024, 'Blackboard response exceeds 16 MiB; narrow the query.')
+      chunks.push(chunk)
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  }
+
+  async function run(a, signal) {
+    const { action, channel = 'general', offset = 0, version, ifVersion, replyTo } = a
+    for (const key of ['offset', 'since', 'ifVersion', 'version', 'seq', 'replyTo', 'limit', 'tail']) {
+      if (a[key] === undefined) continue
+      const min = ['offset', 'since', 'ifVersion'].includes(key) ? 0 : 1
+      check(Number.isSafeInteger(a[key]) && a[key] >= min && (!['tail', 'limit'].includes(key) || a[key] <= 200), `Invalid ${key}`)
+    }
+    const send = (path, options) => request(path, { ...options, signal, timeout: 15_000 })
+    const list = (data, field) => page(data, field, offset, a.limit ?? 100)
+    if (a.tool === 'read') {
+      if (action === 'channels') return list(await send('/channels'), 'channels')
+      if (action === 'health') return record(await send('/health'))
+      if (action === 'get') {
+        check(a.seq !== undefined, 'get requires seq.')
+        return record(await send(`/messages/${a.seq}`), offset)
+      }
+      check(action === undefined || action === 'messages', 'Unknown read action.')
+      check(a.since === undefined || a.tail === undefined, 'Use since or tail, not both.')
+      const query = { channel, since: a.since, limit: a.limit ?? a.tail ?? 20,
+        tail: a.since === undefined ? a.tail ?? a.limit ?? 20 : undefined,
+        to: a.mine ? name(a.identity) : undefined, not_from: a.others ? name(a.identity) : undefined }
+      const data = await send('/messages', { query })
+      data.messages = data.messages.filter(m => (a.from === undefined || m.from === a.from) &&
+        (replyTo === undefined || m.reply_to === replyTo))
+      return page(data, 'messages', 0, query.limit)
+    }
+    if (a.tool === 'post') {
+      const posted = await send('/messages', { method: 'POST', body: {
+        channel, from: name(a.identity), to: a.to === undefined ? undefined : name(a.to),
+        reply_to: replyTo, body: content(a.body, a.json),
+      } })
+      if (JSON.stringify(posted).length > budget) return { seq: posted.seq, truncated: true, hint: 'Use get by seq.' }
+      return posted
+    }
+    check(a.tool === 'note', 'Unknown tool.')
+    if (action === 'list' || action === 'trash') {
+      const query = { prefix: a.prefix, updated_after: a.updatedAfter, values: a.values ? 1 : undefined,
+        deleted: action === 'trash' ? 1 : undefined }
+      return list(await send('/notes', { query }), 'notes')
+    }
+    if (action === 'get' && a.keys !== undefined) {
+      check(!a.key && version === undefined && Array.isArray(a.keys) && a.keys.length && a.keys.length <= 20, 'Use 1-20 keys without key/version.')
+      const notes = [], missing = []
+      for (const key of new Set(a.keys)) {
+        try {
+          const note = await send(notePath(key))
+          notes.push(JSON.stringify(note).length > budget ? { key, version: note.version, truncated: true, hint: 'Use get with key and offset.' } : note)
+        } catch (error) {
+          if (error.status !== 404) throw error
+          missing.push(key)
+        }
+      }
+      return list({ notes, missing }, 'notes')
+    }
+    const path = notePath(a.key)
+    if (action === 'history') return list(await send(path, { query: { history: 1 } }), 'versions')
+    if (action === 'get') return record(await send(path, { query: { version } }), offset)
+    check(['set', 'restore', 'delete'].includes(action), 'Unknown note action.')
+    check(ifVersion !== undefined && (ifVersion > 0 || action === 'set'), 'Provide ifVersion (current version, or 0 for create).')
+    const lock = { by: name(a.identity), if_version: ifVersion }
+    if (action === 'delete') return record(await send(path, { method: 'DELETE', query: lock }))
+    let value
+    if (action === 'restore') {
+      check(version !== undefined, 'Provide a historical version to restore.')
+      const previous = await send(path, { query: { version } })
+      check(previous.version === version && Object.hasOwn(previous, 'value'), 'Historical version has no recoverable value.')
+      value = previous.value
+    } else value = content(a.value, a.json)
+    const result = await send(path, { method: 'PUT', body: { ...lock, value } })
+    delete result.value
+    return record(result)
+  }
+  return { request, run }
+}

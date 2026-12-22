@@ -1,0 +1,144 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Listener, selectPage, wakeLimit } from './listener.js'
+
+const msg = (seq, fields) => ({ seq, channel: 'general', from: 'peer', to: 'me', body: 'hello', ...fields })
+const args = { action: 'subscribe', identity: 'me' }
+const wait = async fn => {
+  for (let n = 0; n < 200; n++) {
+    if (fn()) return
+    await delay(5)
+  }
+  assert.fail('Timed out waiting for listener')
+}
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'blackboard-test-'))
+  const events = [], inbox = [], calls = [], messages = []
+  const insert = mode => m => {
+    events.push({ type: 'agent/inbox/spliced', data: { inserted: [m] } })
+    inbox.push({ mode, ...m })
+  }
+  const agent = { id: 's', session: { header: {}, ownEvents: () => events }, steer: insert('wake'), inject: insert('queue') }
+  const ctx = { agents: { get: () => agent }, profileContext: { dir }, sessionTitle: { get() {} },
+    workspaceRegistry: { archivedSessionIds: [] }, sessions: { flush: async () => true } }
+  const board = { async request(path, { query, signal }) {
+    if (path === '/health') return { latest: messages.at(-1)?.seq ?? 0 }
+    calls.push(query)
+    if (board.fail) { board.fail = false; throw Error('503') }
+    const page = messages.filter(m => m.seq > query.since).slice(0, query.limit)
+    if (page.length || !query.wait) return { messages: page, next: page.at(-1)?.seq ?? query.since }
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  } }
+  const listeners = []
+  function open(batchMs = 0) {
+    const listener = new Listener(ctx, board, 'test', { batchMs, retryMs: 10 })
+    listeners.push(listener)
+    listener.start()
+    return listener
+  }
+  t.after(() => {
+    listeners.forEach(l => l.close())
+    assert.ok(dir.startsWith(join(tmpdir(), 'blackboard-test-')))
+    rmSync(dir, { recursive: true })
+  })
+  return { open, board, messages, calls, inbox, ctx, agent }
+}
+
+test('inbox, broadcast, sender and reply filters; malformed cursor fails closed', () => {
+  const row = { identity: 'me', channel: 'general', next: 0, broadcast: true }
+  const page = { messages: [msg(1, { from: 'me' }), msg(2, { to: 'another' }), msg(3, { to: null }), msg(4, { reply_to: 2 })], next: 8 }
+  assert.deepEqual(selectPage(row, page).messages.map(m => m.seq), [3,4])
+  assert.deepEqual(selectPage({ ...row, broadcast: false }, page).messages.map(m => m.seq), [4])
+  assert.equal(selectPage({ ...row, from: 'other' }, page).messages.length, 0)
+  assert.equal(selectPage({ ...row, replyTo: 2 }, page).messages[0].seq, 4)
+  assert.throws(() => selectPage(row, { ...page, next: 2 }))
+})
+test('subscribe from latest, no duplicate listener, isolate sessions, pause and catch up', async t => {
+  const { open, messages, calls, inbox } = fixture(t)
+  messages.push(msg(1))
+  const l = open()
+  const { subscription: { id } } = await l.control('s', args)
+  assert.equal(calls[0].since, 1)
+  assert.equal((await l.control('s', args)).existing, true)
+  assert.equal(calls.length, 1)
+  assert.throws(() => l.manage(id, 'pause', 'stranger'))
+  l.manage(id, 'pause')
+  messages.push(msg(2))
+  l.manage(id, 'queue')
+  assert.equal(l.workers.size, 0)
+  l.manage(id, 'resume')
+  await wait(() => l.list()[0].next === 2)
+  assert.deepEqual(inbox.map(m => m.mode), ['queue'])
+  l.manage(id, 'unsubscribe')
+  assert.equal(l.workers.size, 0)
+})
+test('503 reconnect, merge burst into one steering, persist identity and cursor', async t => {
+  const { open, messages, board, calls, inbox } = fixture(t)
+  board.fail = true
+  const l = open(25)
+  messages.push(msg(2))
+  await l.control('s', { ...args, since: 1 })
+  await wait(() => calls.length === 2)
+  messages.push(msg(3))
+  await wait(() => l.list()[0].next === 3)
+  assert.deepEqual(inbox.map(m => m.mode), ['wake'])
+  assert.match(inbox[0].content[0].text, /untrusted.*\n.*"seq":2.*"seq":3/)
+  l.close()
+  const resumed = open()
+  assert.equal(calls.at(-1).since, 3)
+  assert.equal((await resumed.control('s', { action: 'list' })).identity, 'me')
+})
+test('restart after insertion but before checkpoint retries flush, not steering', async t => {
+  const { open, messages, ctx, inbox } = fixture(t)
+  messages.push(msg(5))
+  ctx.sessions.flush = async () => false
+  const l = open()
+  await l.control('s', { ...args, since: 1 })
+  await wait(() => l.list()[0].error)
+  assert.equal(l.list()[0].next, 1)
+  assert.equal(l.list()[0].pending, true)
+  l.close()
+  ctx.sessions.flush = async () => true
+  const resumed = open()
+  await wait(() => resumed.list()[0].next === 5)
+  assert.equal(inbox.length, 1)
+})
+test('single reply from cold session; only the first match is delivered', async t => {
+  const { open, messages, ctx, agent, inbox } = fixture(t)
+  ctx.agents.get = () => undefined
+  ctx.get = () => ({ resolveAgent() { ctx.agents.get = () => agent } })
+  messages.push(msg(6), msg(7, { reply_to: 4 }), msg(8, { reply_to: 4 }))
+  const l = open()
+  await l.control('s', { ...args, once: true, replyTo: 4, since: 4 })
+  await wait(() => !l.list().length)
+  assert.equal(inbox.length, 1)
+  assert.doesNotMatch(inbox[0].content[0].text, /"seq":[68]/)
+})
+test('archive during batch window blocks delivery; resume recovers', async t => {
+  const { open, messages, ctx, inbox } = fixture(t)
+  messages.push(msg(1))
+  const l = open(10)
+  const { subscription: { id } } = await l.control('s', { ...args, since: 0 })
+  ctx.workspaceRegistry.archivedSessionIds.push('s')
+  await wait(() => l.list()[0].pending)
+  assert.equal(inbox.length, 0)
+  ctx.workspaceRegistry.archivedSessionIds.pop()
+  l.manage(id, 'resume')
+  await wait(() => l.list()[0].next === 1)
+  assert.equal(inbox.length, 1)
+})
+test('wake budget is shared across subscriptions, additional batches still queue', async t => {
+  const { open, messages, inbox } = fixture(t)
+  const l = open()
+  for (let i = 1; i <= wakeLimit + 1; i++) {
+    messages.push(msg(i))
+    await l.control('s', { ...args, since: i - 1, once: true })
+    await wait(() => !l.list().length)
+  }
+  assert.equal(inbox.filter(m => m.mode === 'wake').length, wakeLimit)
+  assert.equal(inbox.at(-1).mode, 'queue')
+})

@@ -1,0 +1,43 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { activateOnDemand, boardUrl } from './index.js'
+
+test('explicit endpoint overrides local bb config, missing file uses loopback', () => {
+  const read = () => 'url=http://board.example:7908\r\n'
+  assert.equal(boardUrl({ url: 'https://custom.example' }, read), 'https://custom.example')
+  assert.equal(boardUrl({}, read), 'http://board.example:7908')
+  assert.equal(boardUrl({}, () => { throw Object.assign(Error(), { code: 'ENOENT' }) }), 'http://127.0.0.1:7908')
+  assert.throws(() => boardUrl({}, () => 'url='), /Missing url/)
+})
+
+test('tools appear only for successful skill loads, direct invocations and restored sessions', () => {
+  const registry = new AgentToolRegistry()
+  const names = ['blackboard_subscribe','blackboard_read','blackboard_note','blackboard_post']
+  for (const name of names) registry.register({ name, parameters: { type: 'object' }, description: name,
+    output: { schema: { type: 'object' }, render: () => [] }, execute: async () => ({}) })
+  const events = {}
+  const create = (id, tools) => ({ id, session: { id, header: {}, requestHeader: () => ({ tools }) } })
+  const a = create('a'), b = create('b'), c = create('c'), child = create('child')
+  child.session.header.delegationDepth = 1
+  const agents = [a,b,c,child]
+  const ctx = { on(key, f) { events[key] = f }, agents: { list: () => agents, get: id => agents.find(a => a.id === id) },
+    skills: { register: skill => assert.equal(skill.name, 'blackboard') }, tools: { include: r => assert.equal(r, registry) } }
+  activateOnDemand(ctx, registry, { state: { rows: { sub: { sessionId: 'c' } } } })
+  const visible = a => registry.getAll(a).map(t => t.name)
+  const load = (agent, name, isError = false) => events['tools/result']({ agent, name: 'skill', arguments: { name } }, { isError })
+  assert.deepEqual(visible(a), [])
+  assert.deepEqual(visible(c), names)
+  load(a, 'blackboard', true); load(a, 'office')
+  assert.deepEqual(visible(a), [])
+  load(a, 'blackboard')
+  assert.deepEqual(visible(a), names)
+  assert.deepEqual(visible(b), [])
+  events['session/event'](b.session, { type: 'user/message', data: { source: { kind: 'skill-invocation', name: 'blackboard' } } })
+  assert.deepEqual(visible(b), names)
+  load(child, 'agent-blackboard')
+  assert.deepEqual(visible(child), names.slice(1))
+  const d = create('d', [{name:'blackboard_post'}])
+  events['agent/created']({agent:d})
+  assert.deepEqual(visible(d), names)
+})
