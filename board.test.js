@@ -70,11 +70,17 @@ test('version preconditions, conflict and deletion are protected', async t => {
   assert.deepEqual(await note('set', { ifVersion: 0, value: '{"ok":true}', json: true }), { version: 1 })
   assert.deepEqual(calls[0], { path: '/notes/task/计划', method: 'PUT', query: {}, body: { by: 'worker', if_version: 0, value: { ok: true } } })
   reply({ error: 'conflict' }, 409)
-  await assert.rejects(note('set', { ifVersion: 1, value: 'new' }), { status: 409 })
+  reply({ version: 3, updated_at: '2026-12-22T02:00:00Z', value: 'untrusted' })
+  await assert.rejects(note('set', { ifVersion: 1, value: 'new' }), { status: 409, currentVersion: 3,
+    updatedAt: '2026-12-22T02:00:00.000Z', message: /currentVersion=3; updatedAt=2026-12-22T02:00:00.000Z$/ })
+  assert.equal(calls[2].method, 'GET')
   reply({ deleted: true, version: 4 })
   await note('delete', { ifVersion: 3 })
-  assert.equal(calls[2].method, 'DELETE')
-  assert.deepEqual(calls[2].query, { by: 'worker', if_version: '3' })
+  assert.equal(calls[3].method, 'DELETE')
+  assert.deepEqual(calls[3].query, { by: 'worker', if_version: '3' })
+  reply({}, 428); reply({}, 404)
+  await assert.rejects(note('delete', { ifVersion: 1 }), { status: 428 })
+  assert.deepEqual(calls.slice(4).map(c => c.method), ['DELETE', 'GET'])
 })
 
 test('history, recycle bin, restore with original JSON value and deletion lock', async t => {

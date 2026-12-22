@@ -22,7 +22,14 @@ function fixture(t) {
     events.push({ type: 'agent/inbox/spliced', data: { inserted: [m] } })
     inbox.push({ mode, ...m })
   }
-  const agent = { id: 's', session: { header: {}, ownEvents: () => events }, steer: insert('wake'), inject: insert('queue') }
+  const agent = { id: 's', status: 'idle', whenIdle: async () => {}, session: { header: {}, ownEvents: () => events }, steer: insert('wake'), inject: insert('queue'),
+    inbox: { nextStep: inbox, replace(id, message) {
+      const i = inbox.findIndex(m => m.id === id)
+      if (i < 0) return false
+      events.push({ type: 'agent/inbox/spliced', data: { inserted: [message] } })
+      inbox[i] = { ...message, mode: inbox[i].mode }
+      return true
+    } } }
   const ctx = { agents: { get: () => agent }, profileContext: { dir }, sessionTitle: { get() {} },
     workspaceRegistry: { archivedSessionIds: [] }, sessions: { flush: async () => true } }
   const board = { async request(path, { query, signal }) {
@@ -100,6 +107,8 @@ test('restart after insertion but before checkpoint retries flush, not steering'
   await l.control('s', { ...args, since: 1 })
   await wait(() => l.list()[0].error)
   assert.equal(l.list()[0].next, 1)
+  assert.equal(l.list()[0].receivedThrough, 5)
+  assert.deepEqual(l.list()[0].pendingSeqs, [5])
   assert.equal(l.list()[0].pending, true)
   l.close()
   ctx.sessions.flush = async () => true
@@ -117,6 +126,18 @@ test('single reply from cold session; only the first match is delivered', async 
   await wait(() => !l.list().length)
   assert.equal(inbox.length, 1)
   assert.doesNotMatch(inbox[0].content[0].text, /"seq":[68]/)
+})
+test('legacy persisted notices recover references without replaying body text', async t => {
+  const { open, inbox } = fixture(t)
+  const l = open()
+  l.put({ id: 'old', sessionId: 's', identity: 'me', channel: 'general', next: 1, delivery: 'wake', broadcast: true,
+    pending: { id: 'old-batch', next: 4, text: 'Blackboard: old\n' + JSON.stringify({ messages: [msg(4)] }) } })
+  l.close()
+  const r = open()
+  await wait(() => r.list()[0].next === 4)
+  assert.equal(inbox[0].id, 'old-batch')
+  assert.match(inbox[0].content[0].text, /"seq":4/)
+  assert.doesNotMatch(inbox[0].content[0].text, /hello/)
 })
 test('archive during batch window blocks delivery; resume recovers', async t => {
   const { open, messages, ctx, inbox } = fixture(t)
@@ -138,7 +159,83 @@ test('wake budget is shared across subscriptions, additional batches still queue
     messages.push(msg(i))
     await l.control('s', { ...args, since: i - 1, once: true })
     await wait(() => !l.list().length)
+    if (i === wakeLimit) inbox.splice(0).forEach(m => assert.equal(m.mode, 'wake'))
   }
-  assert.equal(inbox.filter(m => m.mode === 'wake').length, wakeLimit)
+  assert.equal(l.recent('s').length, wakeLimit)
   assert.equal(inbox.at(-1).mode, 'queue')
+})
+
+test('running sessions merge unclaimed references, never external text or extra wakes', async t => {
+  const { open, messages, inbox, agent } = fixture(t)
+  agent.status = 'running'
+  const l = open()
+  for (let i = 1; i <= 3; i++) {
+    messages.push(msg(i, { body: 'external payload', from: 'invalid sender!' }))
+    await l.control('s', { ...args, since: i - 1, once: true })
+    await wait(() => !l.list().length)
+    assert.equal(inbox.length, 1)
+    assert.equal(inbox[0].mode, 'queue')
+    assert.doesNotMatch(inbox[0].content[0].text, /external payload|invalid sender/)
+    if (i === 2) assert.match(inbox.shift().content[0].text, /"seq":1.*"seq":2/)
+  }
+  assert.doesNotMatch(inbox[0].content[0].text, /"seq":[12]/)
+  assert.equal(l.recent('s').length, 0)
+})
+
+test('one wake during idle maintenance, independent filters and recovery of merged insertion', async t => {
+  const { open, messages, agent, ctx, inbox } = fixture(t)
+  agent.whenIdle = () => new Promise(() => {})
+  const l = open()
+  messages.push(msg(1), msg(2, { from: 'other' }))
+  await l.control('s', { ...args, since: 0, from: 'peer' })
+  await wait(() => l.list()[0].next === 2)
+  ctx.sessions.flush = async () => false
+  await l.control('s', { ...args, since: 0, from: 'other' })
+  await wait(() => l.list()[1]?.error)
+  assert.equal(l.recent('s').length, 1)
+  assert.equal(inbox.length, 1)
+  assert.match(inbox[0].content[0].text, /"seq":1.*"seq":2/)
+  l.close()
+  ctx.sessions.flush = async () => true
+  const resumed = open()
+  await wait(() => resumed.list()[1].next === 2)
+  assert.equal(resumed.list()[1].lastMerged, true)
+  assert.equal(inbox.length, 1)
+})
+
+test('manual confirmation survives restart, never skips messages and does not bypass pause', async t => {
+  const { open, messages, inbox } = fixture(t)
+  const l = open()
+  messages.push(msg(2), msg(3, { from: 'me' }), msg(5))
+  const { subscription: { id } } = await l.control('s', { ...args, since: 0, manualAck: true })
+  await wait(() => l.list()[0].awaitingAck)
+  l.close()
+  messages.push(msg(6))
+  const r = open()
+  const status = async () => (await r.control('s', { action: 'status', id })).subscription
+  assert.deepEqual((await status()).awaitingAck, [2, 5])
+  assert.equal(r.workers.size, 0)
+  const ack = (seqs, session = 's') => r.control(session, { action: 'ack', id, seqs })
+  await assert.rejects(ack([2, 5], 'other'), /Unknown/)
+  for (const seqs of [[5], [5, 2], [2, 5, 6], []]) await assert.rejects(ack(seqs), /complete/)
+  r.manage(id, 'pause')
+  await ack([2, 5])
+  assert.equal((await status()).acknowledgedThrough, 5)
+  assert.equal(r.workers.size, 0)
+  r.manage(id, 'resume')
+  await wait(() => r.list()[0].awaitingAck)
+  await assert.rejects(ack([2, 5]), /complete/)
+  assert.deepEqual((await status()).awaitingAck, [6])
+  assert.equal(inbox.length, 2)
+})
+
+test('manual once retains its only batch until confirmed', async t => {
+  const { open, messages } = fixture(t)
+  messages.push(msg(1), msg(2))
+  const l = open()
+  const { subscription: { id } } = await l.control('s', { ...args, since: 0, once: true, manualAck: true })
+  await wait(() => l.list()[0]?.awaitingAck)
+  assert.deepEqual(l.list()[0].awaitingAck, [1])
+  await l.control('s', { action: 'ack', id, seqs: [1] })
+  assert.equal(l.list().length, 0)
 })

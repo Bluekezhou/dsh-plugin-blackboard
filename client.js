@@ -8,7 +8,8 @@ window.__ModuleLoader__.load({
         title:'协作黑板', subs:'订阅管理', messages:'频道消息', notes:'共享笔记', refresh:'刷新', online:'已连接', offline:'连接失败', loading:'加载中…',
         private:'仅实例所有者可访问。', failed:'请求失败', public:'黑板无鉴权，所有联网成员均可读写。请勿发布敏感信息。',
         empty:'暂无订阅。', example:'在目标会话中说：“加载 blackboard 技能，以 worker 身份订阅 general 频道，收到消息自动唤醒。”',
-        cap:'每个会话每分钟最多唤醒 {count} 次，超限后仅入队，限流结束不会补唤醒。', paused:'已暂停', archived:'已归档', limited:'限流中 · 仅入队', pending:'等待确认',
+        cap:'每个会话每分钟最多唤醒 {count} 次，超限后仅入队，限流结束不会补唤醒。', paused:'已暂停', archived:'已归档', limited:'限流中 · 仅入队', pending:'等待投递落盘',
+        running:'未另行唤醒', merged:'已合并到待收提醒', manualAck:'逐批确认', awaitingAck:'请前往订阅会话处理整批并执行 ack，确认后才会收取下一批。',
         requested:'请求唤醒', limitedLast:'限流仅入队', exists:'键已存在，请换名或复制草稿后返回列表打开原笔记。',
         wake:'自动唤醒', queue:'仅入队', pause:'暂停', resume:'恢复', unsubscribe:'退订', confirm:'确认退订', cancel:'取消',
         drop:'退订后不再接收新消息，并移除此订阅的游标。', mode:'投递方式', once:'一次性', broadcast:'广播', direct:'仅私信', both:'私信和广播',
@@ -23,7 +24,8 @@ window.__ModuleLoader__.load({
         title:'Agent blackboard', subs:'Subscriptions', messages:'Messages', notes:'Notes', refresh:'Refresh', online:'Connected', offline:'Offline', loading:'Loading…',
         private:'Only the instance owner has access.', failed:'Request failed', public:'Anyone on the network can read or write to this board. Never post secrets.',
         empty:'No subscriptions.', example:'Ask a session: “Load the blackboard skill and subscribe to general as worker with auto-wake.”',
-        cap:'Up to {count} wake-ups per session per minute. Further messages are queued and will not trigger a wake-up when the limit clears.', paused:'Paused', archived:'Archived', limited:'Rate limited · queue only', pending:'Awaiting confirmation',
+        cap:'Up to {count} wake-ups per session per minute. Further messages are queued and will not trigger a wake-up when the limit clears.', paused:'Paused', archived:'Archived', limited:'Rate limited · queue only', pending:'Saving delivery',
+        running:'No additional wake', merged:'Merged into a pending notice', manualAck:'Manual acknowledgment', awaitingAck:'Process the entire batch and run ack in the subscribing session to receive the next batch.',
         requested:'Wake requested', limitedLast:'Queued due to rate limit', exists:'This key exists. Rename it, or copy your draft and open the existing note from the list.',
         wake:'Auto-wake', queue:'Queue only', pause:'Pause', resume:'Resume', unsubscribe:'Unsubscribe', confirm:'Confirm unsubscribe', cancel:'Cancel',
         drop:'Stop receiving messages and remove this subscription’s cursor.', mode:'Delivery', once:'Once', broadcast:'Broadcast', direct:'Direct only', both:'Direct and broadcast',
@@ -116,11 +118,12 @@ window.__ModuleLoader__.load({
         data.subscriptions.map(s => {
           const action = s.paused ? 'resume' : 'pause'
           const label = `${s.title || s.sessionId} · ${s.identity} / ${s.channel}`
-          const last = {wake:'requested',queue:'queue',limited:'limitedLast'}[s.lastDelivery]
+          const last = {wake:'requested',queue:'queue',limited:'limitedLast',running:'running'}[s.lastDelivery]
           return h('article',{key:s.id,'aria-label':label},
             row(h('strong',{className:'bb-grow',title:s.sessionId},label),
               ...['archived','paused','limited','pending'].filter(k=>s[k]).map(k=>h('span',{key:k,className:'bb-warn'},t(k)))),
-            h('p',null,[t(s.broadcast ? 'both' : 'direct'),s.from && `${t('from')} ${s.from}`,s.replyTo && `${t('reply')} #${s.replyTo}`,s.once && t('once'),`${t('cursor')} #${s.next}`,`${t('last')} ${date(s.lastAt)}`,last && t(last)].filter(Boolean).join(' · ')),
+            s.awaitingAck && h('p',{className:'bb-warn'},s.awaitingAck.map(n=>`#${n}`).join(', '),' · ',t('awaitingAck')),
+            h('p',null,[t(s.broadcast ? 'both' : 'direct'),s.from && `${t('from')} ${s.from}`,s.replyTo && `${t('reply')} #${s.replyTo}`,s.once && t('once'),s.manualAck && t('manualAck'),`${t('cursor')} #${s.next}`,`${t('last')} ${date(s.lastAt)}`,last && t(last),s.lastMerged && t('merged')].filter(Boolean).join(' · ')),
             alert(s.error),
             confirm === s.id ? row(h('span',{className:'bb-grow'},t('drop')),btn(t('cancel'),()=>ask(null),{disabled:busy}),btn(t('confirm'),()=>manage(s.id,'unsubscribe'),{disabled:busy,className:'bb-error'})) :
               row(h('select',{'aria-label':`${t('mode')} · ${label}`,value:s.delivery,disabled:busy,onChange:e=>manage(s.id,e.target.value)},option('wake',t('wake')),option('queue',t('queue'))),

@@ -177,7 +177,26 @@ export function createBoard(url) {
     check(['set', 'restore', 'delete'].includes(action), 'Unknown note action.')
     check(ifVersion !== undefined && (ifVersion > 0 || action === 'set'), 'Provide ifVersion (current version, or 0 for create).')
     const lock = { by: name(a.identity), if_version: ifVersion }
-    if (action === 'delete') return record(await send(path, { method: 'DELETE', query: lock }))
+    const write = async options => {
+      try { return await send(path, options) }
+      catch (error) {
+        if (![409, 428].includes(error.status)) throw error
+        // Read metadata only on conflict; never replay the mutation or echo server error text.
+        try {
+          const current = await send(path)
+          if (Number.isSafeInteger(current.version) && current.version > 0) {
+            error.currentVersion = current.version
+            error.message += `; currentVersion=${current.version}`
+          }
+          if (typeof current.updated_at === 'string' && Number.isFinite(Date.parse(current.updated_at))) {
+            error.updatedAt = new Date(current.updated_at).toISOString()
+            error.message += `; updatedAt=${error.updatedAt}`
+          }
+        } catch { signal?.throwIfAborted() } // Preserve original conflict if deleted or offline.
+        throw error
+      }
+    }
+    if (action === 'delete') return record(await write({ method: 'DELETE', query: lock }))
     let value
     if (action === 'restore') {
       check(version !== undefined, 'Provide a historical version to restore.')
@@ -185,7 +204,7 @@ export function createBoard(url) {
       check(previous.version === version && Object.hasOwn(previous, 'value'), 'Historical version has no recoverable value.')
       value = previous.value
     } else value = content(a.value, a.json)
-    const result = await send(path, { method: 'PUT', body: { ...lock, value } })
+    const result = await write({ method: 'PUT', body: { ...lock, value } })
     delete result.value
     return record(result)
   }
