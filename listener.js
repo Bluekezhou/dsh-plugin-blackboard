@@ -25,7 +25,11 @@ export function selectPage(row, page) {
     const validChannel = row.allChannels ? typeof m.channel === 'string' && namePattern.test(m.channel) : m.channel === row.channel
     if (!seq(m.seq) || m.seq <= prev || m.seq > page.next || !validChannel || typeof m.from !== 'string') throw Error('Invalid blackboard sequence or channel')
     prev = m.seq
-    if (m.from === row.identity || (m.to == null ? !row.broadcast : m.to !== row.identity)) continue
+    if (m.from === row.identity) continue
+    // Inbox queries may project `to` to one name; recipients is the full list.
+    const to = m.recipients?.length ? m.recipients : m.to
+    const addressed = Array.isArray(to) ? to.includes(row.identity) : to === row.identity
+    if (to == null ? !row.broadcast : !addressed) continue
     if ((row.from && row.from !== m.from) || (row.replyTo && row.replyTo !== m.reply_to)) continue
     const ref = { seq: m.seq, from: namePattern.test(m.from) ? m.from : '?' }
     if (row.allChannels) ref.channel = m.channel

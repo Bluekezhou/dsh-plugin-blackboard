@@ -63,6 +63,22 @@ test('text, JSON and replies are serialized explicitly; invalid inputs never pos
   assert.equal(calls.length, 2)
 })
 
+test('group post uses one request and one seq; invalid recipients never broadcast', async t => {
+  const { run, calls, reply } = await fixture(t)
+  const post = to => run({ tool: 'post', identity: 'lead', to, body: 'review', replyTo: 7 })
+  const full = Array.from({ length: 64 }, (_, i) => `r-${i}`)
+  for (const to of [[], null, 'a,', ['a', ' '], ['a', 1], ['a,b'], [...full, 'extra']])
+    await assert.rejects(post(to), /identity|recipients/)
+  assert.equal(calls.length, 0)
+  for (const [to, expected] of [['a, b,a', ['a', 'b']], [['a', 'a'], 'a'], [full, full]]) {
+    const seq = calls.length + 10
+    reply({ seq, to: expected })
+    assert.deepEqual(await post(to), { seq, to: expected })
+    assert.deepEqual(calls.at(-1).body, { channel: 'general', from: 'lead', body: 'review', to: expected, reply_to: 7 })
+  }
+  assert.equal(calls.length, 3)
+})
+
 test('version preconditions, conflict and deletion are protected', async t => {
   const { note, reply, calls } = await fixture(t)
   for (const action of ['delete', 'set', 'restore']) await assert.rejects(note(action), /ifVersion/)

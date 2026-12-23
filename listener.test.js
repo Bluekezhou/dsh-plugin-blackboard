@@ -64,6 +64,21 @@ test('inbox, broadcast, sender and reply filters; malformed cursor fails closed'
   assert.equal(selectPage({ ...row, replyTo: 2 }, page).messages[0].seq, 4)
   assert.throws(() => selectPage(row, { ...page, next: 2 }))
 })
+test('group delivery uses full membership, never treats other groups as broadcasts', () => {
+  const row = { identity: 'me', channel: 'general', next: 0, broadcast: true }
+  const page = { next: 9, messages: [
+    msg(1, { to: null, recipients: ['them', 'other'] }),
+    msg(2, { to: 'them', recipients: ['them', 'me'] }),
+    msg(3, { to: ['other', 'me'] }), msg(4, { to: null }),
+    msg(5, { from: 'me', recipients: ['me', 'other'] }),
+    msg(6, { to: null, recipients: ['me', 'them'], reply_to: 2 }),
+    msg(7, { recipients: ['someone', 'other'] }), msg(8),
+  ] }
+  assert.deepEqual(selectPage(row, page).messages.map(m => m.seq), [2, 3, 4, 6, 8])
+  const direct = { ...row, allChannels: true, channel: undefined, broadcast: false }
+  assert.deepEqual(selectPage(direct, page).messages.map(m => m.seq), [2, 3, 6, 8])
+  assert.equal(selectPage({ ...direct, replyTo: 2, once: true }, page).next, 6)
+})
 test('direct-only polls and batch reads still filter broadcasts from legacy servers', async t => {
   const { open, messages, calls, inbox } = fixture(t)
   messages.push(msg(1, { to: null }), msg(2))

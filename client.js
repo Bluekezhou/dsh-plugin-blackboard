@@ -143,6 +143,10 @@ window.__ModuleLoader__.load({
         current && h(Feed,{key:current.channel,channel:current.channel,last:current.last_seq,api,t,revision}))
     }
     function Feed({api,t,revision,channel,last}) {
+      function recipients(m) {
+        const to = m.recipients?.length ? m.recipients : m.to
+        return Array.isArray(to) ? to.join(', ') : to || t('broadcast')
+      }
       const [cursors,set] = useState([])
       const recent = !cursors.length
       const query = useRead(api,'board',{tool:'read',action:'messages',channel,...(recent?{tail:50}:{since:cursors.at(-1),limit:50})},revision)
@@ -154,7 +158,7 @@ window.__ModuleLoader__.load({
           (!recent || query.data?.truncated) && query.data?.next>(cursors.at(-1) ?? 0) && query.data.next<last && btn(t('next'),()=>set([...cursors,query.data.next]))),
         query.data?.truncated && h('p',null,t('more')),
         readState(t,query), query.data && !list.length && h('p',null,t('none')),
-        list.map(m=>m.truncated ? h('article',{key:m.seq},`#${m.seq} · ${t('longMessage')}`) : h('article',{key:m.seq},row(h('strong',null,`#${m.seq} · ${m.from} → ${m.to || t('broadcast')}`),
+        list.map(m=>m.truncated ? h('article',{key:m.seq},`#${m.seq} · ${t('longMessage')}`) : h('article',{key:m.seq},row(h('strong',{className:'bb-grow'},`#${m.seq} · ${m.from} → ${recipients(m)}`),
           h('p',null,date(m.ts),m.reply_to && ` · ${t('reply')} #${m.reply_to}`)),h('pre',null,format(m.body)))))
     }
     function Notes({api,t,revision,reload}) {

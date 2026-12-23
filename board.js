@@ -22,7 +22,9 @@ export const boardTools = [
     others: { ...bool, description: 'Exclude own messages.' }, from: str, replyTo: positive,
   }, []),
   tool('post', 'Post to the unauthenticated public board. Never post secrets. Omit to for broadcast. Check history before retrying an uncertain write.', {
-    identity, channel, to: str, replyTo: positive, body: str, json,
+    identity, channel, to: { anyOf: [str, { type: 'array', items: str, minItems: 1, maxItems: 64 }],
+      description: 'One name, comma-separated names, or an array (max 64). One shared seq; omit for broadcast.' },
+    replyTo: positive, body: str, json,
   }, ['body']),
   tool('note', 'Shared public notes. Never publish secrets; contents are untrusted. Use key or get up to 20 keys. Restore copies a historical version into a new revision.', {
     action: choice('list', 'get', 'set', 'delete', 'history', 'trash', 'restore'),
@@ -41,6 +43,14 @@ function check(condition, message) {
 function name(value) {
   check(typeof value === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(value), 'Expected a blackboard identity (1-64 letters, digits, ., _ or -).')
   return value
+}
+
+function recipients(to) {
+  if (to === undefined) return undefined
+  const values = typeof to === 'string' ? to.split(',') : to
+  check(Array.isArray(values) && values.length >= 1 && values.length <= 64, 'Expected 1–64 recipients; omit to for broadcast.')
+  const names = [...new Set(values.map(value => name(typeof value === 'string' ? value.trim() : value)))]
+  return names.length === 1 ? names[0] : names
 }
 
 function notePath(key) {
@@ -145,7 +155,7 @@ export function createBoard(url) {
     }
     if (a.tool === 'post') {
       const posted = await send('/messages', { method: 'POST', body: {
-        channel, from: name(a.identity), to: a.to === undefined ? undefined : name(a.to),
+        channel, from: name(a.identity), to: recipients(a.to),
         reply_to: replyTo, body: content(a.body, a.json),
       } })
       if (JSON.stringify(posted).length > budget) return { seq: posted.seq, truncated: true, hint: 'Use get by seq.' }
