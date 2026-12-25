@@ -103,7 +103,7 @@ test('all channels: global cursor, per-message channels, legacy filtering and AC
   assert.equal(calls[0].not_from, 'me')
   const [batch] = JSON.parse(inbox[0].content[0].text.split('\n')[1])
   assert.equal(batch.allChannels, true)
-  assert.deepEqual(batch.messages, [{ seq: 4, from: 'peer', channel: 'a' }, { seq: 5, from: 'peer', channel: 'b' }])
+  assert.deepEqual(batch.messages, [{ seq: 4, from: 'peer', channel: 'a', body: 'hello' }, { seq: 5, from: 'peer', channel: 'b', body: 'hello' }])
   l.close()
   messages.push(msg(6, { channel: 'new-channel' }))
   const resumed = open()
@@ -232,7 +232,23 @@ test('wake budget is shared across subscriptions, additional batches still queue
   assert.equal(inbox.at(-1).mode, 'queue')
 })
 
-test('running sessions merge unclaimed references, never external text or extra wakes', async t => {
+test('wake inlines text, structured and falsy bodies, with bounded fallback and no extra reads', async t => {
+  const { open, messages, calls, inbox } = fixture(t)
+  const bodies = ['你好\n"hello"', { task: [1, 2] }, false, null, 0, '']
+  bodies.forEach((body, i) => messages.push(msg(i + 1, { body, reply_to: 1 })))
+  messages.push(msg(7, { body: '长'.repeat(5000) }), msg(8, { body: undefined }))
+  const l = open()
+  await l.control('s', { ...args, since: 0, manualAck: true })
+  await wait(() => l.list()[0].next === 8)
+  const [batch] = JSON.parse(inbox[0].content[0].text.split('\n')[1])
+  assert.deepEqual(batch.messages.slice(0, 6).map(m => m.body), bodies)
+  assert.equal(batch.messages[1].reply_to, 1)
+  assert.deepEqual(batch.messages[6], { seq: 7, from: 'peer', truncated: true, preview: '长'.repeat(512) })
+  assert.equal(Object.hasOwn(batch.messages[7], 'body'), false)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(l.list()[0].awaitingAck, [1,2,3,4,5,6,7,8])
+})
+test('running sessions merge inline bodies without extra wakes', async t => {
   const { open, messages, inbox, agent } = fixture(t)
   agent.status = 'running'
   const l = open()
@@ -242,7 +258,8 @@ test('running sessions merge unclaimed references, never external text or extra 
     await wait(() => !l.list().length)
     assert.equal(inbox.length, 1)
     assert.equal(inbox[0].mode, 'queue')
-    assert.doesNotMatch(inbox[0].content[0].text, /external payload|invalid sender/)
+    assert.match(inbox[0].content[0].text, /external payload/)
+    assert.doesNotMatch(inbox[0].content[0].text, /invalid sender/)
     if (i === 2) assert.match(inbox.shift().content[0].text, /"seq":1.*"seq":2/)
   }
   assert.doesNotMatch(inbox[0].content[0].text, /"seq":[12]/)
