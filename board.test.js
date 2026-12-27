@@ -29,8 +29,49 @@ async function fixture(t) {
     note: (action, args) => board.run({ tool: 'note', action, identity: 'worker', key: 'task/计划', ...args }) }
 }
 
-test('three tools and read filters preserve server cursor even when locally filtered', async t => {
-  assert.deepEqual(boardTools.map(x => x.name), ['blackboard_read', 'blackboard_post', 'blackboard_note'])
+test('search requires explicit support on every page and never probes unsupported servers', async t => {
+  const { run, calls, reply } = await fixture(t)
+  for (const search of [undefined, false, 'true', 1]) {
+    reply(search === undefined ? {} : { capabilities: { search } })
+    await assert.rejects(run({ tool: 'search', q: 'hello' }), /search support/)
+  }
+  assert.deepEqual(calls.map(c => c.path), Array(4).fill('/health'))
+})
+
+test('search preserves empty continuation pages, group metadata and opaque cursors', async t => {
+  const { run, calls, reply } = await fixture(t)
+  const args = { q: '验收 & QA', type: 'message', channel: 'dev', from: 'a', to: 'b',
+    after: '2026-12-01', before: '2026-12-02T08:00:00+08:00', order: 'asc', limit: 1 }
+  const hit = { type: 'message', seq: 12, recipients: ['b','c'], snippet: '验收' }
+  const pages = [{ results: [], has_more: true, cursor: 'x+/=?&' }, { results: [hit], has_more: false, cursor: null }]
+  let cursor
+  for (const page of pages) {
+    reply({ capabilities: { search: true } }); reply(page)
+    const data = await run({ tool: 'search', identity: 'worker', ...args, cursor })
+    assert.deepEqual(data, page)
+    assert.deepEqual(calls.at(-1).query, { ...args, limit: '1', ...(cursor ? { cursor } : {}) })
+    cursor = data.cursor
+  }
+  assert.deepEqual(calls.map(c => c.path), ['/health','/search','/health','/search'])
+})
+
+test('search returns note references without injecting general and rejects mixed filters', async t => {
+  const { run, calls, reply } = await fixture(t)
+  const args = { tool: 'search', q: '任务' }
+  for (const invalid of [{ q: ' ' }, { limit: 101 }, { type: 'note', to: 'a' }, { type: 'message', prefix: 'x' },
+    { channel: 'dev', prefix: 'x' }, { before: '2026-12-01T12:00:00' }, { cursor: 123 }])
+    await assert.rejects(run({ ...args, ...invalid }))
+  assert.equal(calls.length, 0)
+  const hit = { type: 'note', key: 'task/1', version: 3, snippet: '任务' }
+  reply({ capabilities: { search: true } }); reply({ results: [hit], has_more: false, cursor: null })
+  assert.deepEqual((await run({ ...args, prefix: 'task/' })).results, [hit])
+  assert.deepEqual(calls[1].query, { q: '任务', prefix: 'task/', type: 'all', order: 'desc', limit: '20' })
+  reply({ capabilities: { search: true } }); reply({ results: [], has_more: true })
+  await assert.rejects(run(args), /Invalid search response/)
+})
+
+test('board tools and read filters preserve server cursor even when locally filtered', async t => {
+  assert.deepEqual(boardTools.map(x => x.name), ['blackboard_read', 'blackboard_post', 'blackboard_note', 'blackboard_search'])
   const { run, reply, calls } = await fixture(t)
   const item = { seq: 12, from: 'a', reply_to: 4, body: 'hello' }
   reply({ messages: [item, { ...item, seq: 13, from: 'b' }], next: 17, latest: 19 })

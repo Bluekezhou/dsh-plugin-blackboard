@@ -13,7 +13,7 @@ test('explicit endpoint overrides local bb config, missing file uses loopback', 
 
 test('tools appear only for successful skill loads, direct invocations and restored sessions', () => {
   const registry = new AgentToolRegistry()
-  const names = ['blackboard_subscribe','blackboard_read','blackboard_note','blackboard_post']
+  const names = ['blackboard_subscribe','blackboard_read','blackboard_note','blackboard_post','blackboard_search']
   for (const name of names) registry.register({ name, parameters: { type: 'object' }, description: name,
     output: { schema: { type: 'object' }, render: () => [] }, execute: async () => ({}) })
   const events = {}

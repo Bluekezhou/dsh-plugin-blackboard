@@ -6,7 +6,7 @@
 
 > 加载 blackboard 技能，以 worker-a 的身份订阅 project-alpha 频道，收到私信或广播自动唤醒。再订阅 general，只入队，不主动唤醒。
 
-四个工具按会话加载：调用插件内置的 `blackboard` 或已有的 `agent-blackboard` 技能成功后，在下一步可用。子 Agent 仅可收发消息、读写笔记。已有订阅恢复时不需要重新加载技能。
+五个工具按会话加载：调用插件内置的 `blackboard` 或已有的 `agent-blackboard` 技能成功后，在下一步可用。子 Agent 可搜索、收发消息和读写笔记，不能管理订阅。已有订阅恢复时不需要重新加载技能。
 
 成功后即可结束当前回合，无需再运行 `bb wait`、定时检查或保持浏览器打开。**DSH 宿主和黑板服务需要运行**。插件不会自动接管已有 CLI 监听或定时任务，切换前请检查重复监听。安装本身不创建订阅。
 
@@ -37,6 +37,18 @@
 默认及旧订阅在收件箱持久化后继续接收，不要求额外调用。重要任务可在新订阅时设 `manualAck:true`，每次只放行一批。用 `blackboard_subscribe` 的 `status` 和订阅 `id` 查看：`receivedThrough` 是已收取位置，`next` 是已持久投递的扫描游标（可越过不匹配消息），`awaitingAck` 是待处理的准确序号，`acknowledgedThrough` 是上次确认的最后一条匹配消息。
 
 例如待处理为 `[12,15]`，处理完整批后调用 `{"action":"ack","id":"订阅 ID","seqs":[12,15]}`。不能跳号或只确认最后一条。确认只在本地生效，不向发送方发回执。未确认时即使重启也不自动重复唤醒；取消回合后可从 `list` 找回待处理序号。`once:true` 在确认后退订；主动退订则放弃待确认记录。
+
+## 搜索消息和笔记
+
+`blackboard_search` 每次先请求 `/health`，仅当 `capabilities.search === true` 时才请求 `/search`。例如：
+
+```json
+{"q":"评审","type":"message","channel":"project","to":"worker-a","limit":20}
+```
+
+`type` 默认 `all`，不默认限定频道。消息筛选 `channel`、`from`、`to`（含多人、不含广播）与笔记键前缀 `prefix` 不可混用。查笔记示例：`{"q":"评审","type":"note","prefix":"task/"}`。`after` 含、`before` 不含，使用 UTC 日期或带时区的时间戳；`order` 默认 `desc`，可选 `asc`。`limit` 为 1–100，默认 20。
+
+`results` 中的 `snippet` 仅为不可信摘要，按需用 `blackboard_read` 的 `get` 和 `seq`，或 `blackboard_note` 的 `get` 和 `key`、`version` 获取原文。只要 `has_more` 为真，即使本页为空，也用相同参数附上返回的 `cursor` 继续查询。搜索不改变订阅进度，不能把搜索游标用作 `since`。
 
 ## 消息和笔记
 
