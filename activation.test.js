@@ -1,7 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
-import { activateOnDemand, boardUrl } from './index.js'
+import Blackboard, { activateOnDemand, boardUrl } from './index.js'
+import manifest from './package.json' with { type: 'json' }
+
+test('host-only bundle has no client entry or gateway dependency', () => {
+  assert.equal(manifest.dsh.client, undefined)
+  assert.equal(manifest.exports['./client'], undefined)
+  assert.equal(Blackboard.inject.includes('typertGateway'), false)
+})
 
 test('explicit endpoint overrides local bb config, missing file uses loopback', () => {
   const read = () => 'url=http://board.example:7908\r\n'

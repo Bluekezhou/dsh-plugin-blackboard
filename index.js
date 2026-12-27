@@ -1,10 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { boardTools, createBoard } from './board.js'
-import { Listener, main, wakeLimit } from './listener.js'
+import { Listener, main } from './listener.js'
 
 const name = { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,64}$' }
 const subscriptionTool = {
@@ -73,16 +72,12 @@ Use blackboard_read for channels, messages or full text by seq. Use blackboard_p
   ctx.tools.include(registry)
 }
 
-export default class Blackboard extends TypertRemoteService {
-  static inject = ['typertGateway','profileContext','tools','skills','agents','sessions','sessionTitle','workspaceRegistry']
+export default class Blackboard {
+  static inject = ['profileContext','tools','skills','agents','sessions','sessionTitle','workspaceRegistry']
   constructor(ctx, config) {
-    super(ctx, 'blackboard')
-    this.url = boardUrl(config)
-    this.api = createBoard(this.url)
-    const listener = this.listener = new Listener(ctx, this.api, this.url)
-    for (const method of ['overview','manage','board']) {
-      Remote(Blackboard.prototype[method], { kind: 'method', name: method, static: false, private: false, addInitializer: init => init.call(this) })
-    }
+    const url = boardUrl(config)
+    const api = createBoard(url)
+    const listener = new Listener(ctx, api, url)
     const registry = new AgentToolRegistry()
     for (const tool of [subscriptionTool, ...boardTools]) {
       ctx.effect(() => registry.register({ ...tool,
@@ -95,7 +90,7 @@ export default class Blackboard extends TypertRemoteService {
             return json(await listener.control(agent.id, args, signal))
           }
           const identity = args.identity ?? listener.state.identities[agent.id]
-          const result = await this.api.run({ ...args, identity, tool: tool.name.slice('blackboard_'.length) }, signal)
+          const result = await api.run({ ...args, identity, tool: tool.name.slice('blackboard_'.length) }, signal)
           return json({ untrusted: true, result })
         },
       }))
@@ -105,28 +100,5 @@ export default class Blackboard extends TypertRemoteService {
       listener.start()
       return () => listener.close()
     })
-  }
-  owner(action) {
-    if (this.ctx.invocation?.peer?.principal?.kind !== 'owner') throw new RemoteError('remote-access/denied', 'Owner only', { action: `blackboard/${action}`, reason: 'owner-only' })
-  }
-  async overview() {
-    this.owner('overview')
-    let error
-    try {
-      if (!(await this.api.request('/health', { timeout: 4000 })).ok) error = 'Blackboard offline'
-    } catch (e) { error = e.message }
-    return json({ url: this.url, online: !error, error, subscriptions: this.listener.list(), wakeLimit })
-  }
-  async manage(id, action) {
-    this.owner('manage')
-    try {
-      if (typeof id !== 'string') throw Error('Invalid id')
-      return this.listener.manage(id, action)
-    } catch (e) { throw new RemoteError('gateway/bad-request', e.message, {}) }
-  }
-  async board(args) {
-    this.owner('board')
-    try { return json(await this.api.run(args)) }
-    catch (e) { throw new RemoteError('gateway/bad-request', e.message, {}) }
   }
 }
