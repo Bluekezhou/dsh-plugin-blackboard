@@ -18,7 +18,9 @@ export const boardTools = [
     action: choice('messages', 'get', 'channels', 'health'), channel, identity,
     since: { ...nat, description: 'Exclusive cursor, incompatible with tail.' },
     tail: { ...limit, description: 'Recent messages before local from/replyTo filtering.' },
-    limit, offset, seq: positive, mine: { ...bool, description: 'Only direct messages to identity and broadcasts.' },
+    limit: { type: 'integer', description: 'List items (1–200), not characters. Ignored for get; omit it.' },
+    offset: { ...nat, description: 'For get, start without offset, then use nextOffset with the same seq. For channels, row offset.' },
+    seq: positive, mine: { ...bool, description: 'Only direct messages to identity and broadcasts.' },
     others: { ...bool, description: 'Exclude own messages.' }, from: str, replyTo: positive,
   }, []),
   tool('post', 'Post to the unauthenticated public board. Never post secrets. Omit to for broadcast. Check history before retrying an uncertain write.', {
@@ -156,6 +158,13 @@ export function createBoard(url) {
     const { action, channel = 'general', offset = 0, version, ifVersion, replyTo } = a
     for (const key of ['offset', 'since', 'ifVersion', 'version', 'seq', 'replyTo', 'limit', 'tail']) {
       if (a[key] === undefined) continue
+      if (key === 'limit' && a.tool === 'read') {
+        if (action !== 'get' && action !== 'health') {
+          check(Number.isInteger(a.limit) && a.limit >= 1 && a.limit <= 200,
+            'Invalid limit: use 1–200 list items, not characters. For one message use action=get and seq without limit.')
+        }
+        continue
+      }
       const min = ['offset', 'since', 'ifVersion'].includes(key) ? 0 : 1
       check(Number.isSafeInteger(a[key]) && a[key] >= min && (!['tail', 'limit'].includes(key) || a[key] <= 200), `Invalid ${key}`)
     }

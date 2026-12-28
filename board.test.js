@@ -172,6 +172,24 @@ test('incremental lists and multi-key get distinguish missing from failure', asy
   await assert.rejects(note('get', args), { status: 503 })
 })
 
+test('get ignores list limit while list actions enforce the item count', async t => {
+  const { run, reply, calls } = await fixture(t)
+  const read = boardTools.find(tool => tool.name === 'blackboard_read')
+  assert.equal(read.parameters.properties.limit.maximum, undefined)
+  const get = { tool: 'read', action: 'get', seq: 9629, limit: 16000 }
+  const message = { seq: 9629, body: 'x'.repeat(17000) }
+  reply(message)
+  assert.deepEqual(await run(get), message)
+  assert.equal(calls[0].path, '/messages/9629')
+  assert.deepEqual(calls[0].query, {})
+  await assert.rejects(run({ ...get, offset: -1 }), /Invalid offset/)
+  for (const action of [undefined, 'messages', 'channels']) {
+    for (const limit of [0, 1.5, 201, 16000])
+      await assert.rejects(run({ tool: 'read', action, limit }), /1–200.*not characters.*action=get/)
+  }
+  assert.equal(calls.length, 1)
+})
+
 test('bounded list and chunked retrieval do not lose the omitted message cursor', async t => {
   const { run, reply } = await fixture(t)
   const message = { seq: 23, body: 'x'.repeat(60_000) }
@@ -182,7 +200,7 @@ test('bounded list and chunked retrieval do not lose the omitted message cursor'
   assert.ok(JSON.stringify(data).length < 1000)
   reply(message)
   reply(message)
-  const get = { tool: 'read', action: 'get', seq: 23 }
+  const get = { tool: 'read', action: 'get', seq: 23, limit: 16000 }
   const first = await run(get)
   const second = await run({ ...get, offset: first.nextOffset })
   assert.deepEqual(JSON.parse(first.chunk + second.chunk), message)
