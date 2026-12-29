@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -114,6 +114,118 @@ test('capability preflight fails closed; replay is not a version conflict and no
   assert.equal(calls.filter(x => x.startsWith('PUT')).length, 2)
 })
 
+function synthetic(identity) {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const der = publicKey.export({ type:'spki', format:'der' })
+  const entry = { identity, key_id:hash(der), public_key:der.toString('base64url') }
+  return { entry, pem:privateKey.export({ type:'pkcs8', format:'pem' }),
+    sign: fields => sign(null, Buffer.from(JSON.stringify(fields)), privateKey).toString('base64url') }
+}
+
+test('signed restore issues zero PUTs for unsigned, unpinned, deleted, mismatched or inactive sources', async t => {
+  const { ctx, bind } = host(t)
+  const writer = synthetic('writer'), source = synthetic('source'), a = session('a')
+  let history, puts = 0, missing = false
+  const server = createServer((req,res) => {
+    req.resume()
+    if (req.method === 'PUT') { puts++; return res.end('{"version":4}') }
+    if (req.url === '/health') return res.end('{"capabilities":{"signed_requests":true,"signed_notes":true}}')
+    if (req.url === '/identities/' + writer.entry.key_id) return res.end(JSON.stringify(writer.entry))
+    if (req.url === '/identities/' + source.entry.key_id) {
+      if (missing) res.writeHead(404)
+      return res.end(JSON.stringify(source.entry))
+    }
+    res.end(JSON.stringify(history))
+  })
+  server.listen(0,'127.0.0.1'); await once(server,'listening')
+  t.after(async () => { server.close(); server.closeAllConnections(); await once(server,'close') })
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const g = bind(a,origin,'writer',writer.pem,writer.entry.key_id,{ source:source.entry.key_id })
+  const board = createBoard(origin,createPilot(ctx,origin))
+  const run = () => board.run({tool:'note',identity:'writer',action:'restore',key:'doc',ifVersion:3,version:2},undefined,a)
+  const p = { origin, key_id:source.entry.key_id, time:String(Date.now()), nonce:Buffer.alloc(16).toString('base64url'), method:'PUT', if_version:1 }
+  const base = { key:'doc',updated_by:'source',version:2,value:{ msg:'original' },proof:p,security:{verified:true,status:'active'} }
+  p.signature = source.sign(['bb-note-v1',origin,'source',p.key_id,p.time,p.nonce,'PUT','doc',1,base.value])
+  for (const patch of [{proof:undefined},{value:{msg:'changed'}},{deleted:true},{key:'other'},{version:3},{updated_by:'other'},
+    ...[{method:'DELETE'},{origin:'http://localhost'},{key_id:writer.entry.key_id},{if_version:2},{if_version:undefined},{if_version:0}].map(change=>({proof:{...p,...change}}))]) {
+    history = { ...base, ...patch }
+    await assert.rejects(run(), /restore source|recoverable value/)
+  }
+  history = base
+  g.peers = {}
+  await assert.rejects(run(), /untrusted restore/)
+  g.peers.source = source.entry.key_id
+  missing = true
+  await assert.rejects(run(), /inactive/)
+  missing = false
+  source.entry.revoked_at = new Date().toISOString()
+  await assert.rejects(run(), /inactive/)
+  delete source.entry.revoked_at
+  assert.equal(puts,0)
+  await run()
+  assert.equal(puts,1)
+})
+
+test('receiver approval gates ACK, resume and delivery changes without blocking safe exit', async t => {
+  const { ctx, bind } = host(t)
+  const origin = 'http://127.0.0.1:17908', owner = session('owner'), { entry, pem } = synthetic('owner')
+  const g = bind(owner,origin,'owner',pem,entry.key_id)
+  const l = new Listener(ctx,{ request:async () => entry },origin,{pilot:createPilot(ctx,origin)})
+  t.after(() => l.close())
+  const row = { id:'sub',sessionId:owner.id,identity:g.identity,keyId:g.keyId,once:true,manualAck:true,awaitingAck:[4],next:4,paused:true }
+  l.put(row)
+  const control = action => l.control(owner.id,{ action,id:row.id,seqs:[4] })
+  g.approved = false
+  for (const action of ['ack','resume','queue','wake']) {
+    await assert.rejects(control(action),/no approved/)
+    assert.equal(l.state.rows.sub,row)
+  }
+  g.approved = true; g.keyId = hash('replacement')
+  await assert.rejects(control('ack'),/binding changed/)
+  g.keyId = row.keyId; entry.revoked_at = 'revoked'
+  await assert.rejects(control('ack'),/receiver revoked/)
+  assert.equal(l.state.rows.sub,row)
+  g.approved = false
+  await control('pause'); await control('unsubscribe')
+  assert.equal(l.state.rows.sub,undefined)
+})
+
+test('rejection counters commit with cursor, survive retry and never consume once', async t => {
+  const { ctx, bind } = host(t)
+  const origin = 'http://127.0.0.1:17908', owner = session('owner'), {entry,pem} = synthetic('owner')
+  const g = bind(owner,origin,'owner',pem,entry.key_id)
+  const page = {messages:[{seq:1,channel:'qa',from:'guest',to:'owner',body:'private text'},
+    {seq:2,channel:'qa',from:'guest',to:'owner',proof:{key_id:'arbitrary'},body:'private text'}],next:2}
+  let checks = 0
+  const board = { request:async path => {
+    if (path === '/messages') return page
+    if (++checks === 2) throw Object.assign(Error('registry temporarily unavailable'),{status:503})
+    return entry
+  } }
+  const opts = {pilot:createPilot(ctx,origin),batchMs:0}, signal = new AbortController().signal
+  const l = new Listener(ctx,board,origin,opts)
+  const row = { id:'sub',sessionId:owner.id,identity:g.identity,keyId:g.keyId,once:true,channel:'qa',next:0 }
+  l.put(row)
+  await assert.rejects(l.poll(row,signal), e => e.status === 503 && !e.blocked)
+  assert.equal(l.state.rows.sub,row)
+  await l.poll(row,signal)
+  l.close()
+  const restored = new Listener(ctx,board,origin,opts)
+  t.after(() => restored.close())
+  const saved = restored.list()[0]
+  assert.deepEqual(saved.rejections,{counts:{unsigned:1,unpinned:1},lastSeq:2,lastReason:'unpinned'})
+  assert.equal(saved.next,2); assert.equal(saved.once,true); assert.equal(saved.pending,false)
+  assert.equal(restored.recent(owner.id).length,0)
+  assert.doesNotMatch(readFileSync(restored.file,'utf8'),/private text|arbitrary|PRIVATE KEY/)
+  entry.revoked_at = 'revoked'
+  board.request = async path => path === '/messages' ? {messages:[],next:5} : entry
+  restored.start()
+  for (let i=0; i<100 && !restored.state.rows.sub.paused; i++) await delay(5)
+  assert.match(restored.list()[0].blockedReason,/receiver revoked/)
+  assert.equal(restored.list()[0].next,2)
+  await assert.rejects(restored.control(owner.id,{ action:'resume',id:'sub' }),/receiver revoked/)
+})
+
 // Optional pinned upstream checkout. No implicit lookup of a live service or CLI config.
 const upstream = process.env.BB_PILOT_SOURCE
 test('loopback: signed writes, pinned group delivery, truncation, recovery and revocation', { skip: !upstream, timeout: 30000 }, async t => {
@@ -139,6 +251,11 @@ test('loopback: signed writes, pinned group delivery, truncation, recovery and r
   receiver.peers = { sender: author.keyId }
   const pilot = createPilot(ctx, origin), board = createBoard(origin, pilot)
   const write = args => board.run({ identity: a.id, ...args }, undefined, a)
+  const legacy = createBoard(origin)
+  await legacy.run({ tool:'note',action:'set',key:'legacy',value:'unsigned',identity:'guest',ifVersion:0 })
+  await write({ tool:'note',action:'set',key:'legacy',value:'signed',ifVersion:1 })
+  await assert.rejects(write({ tool:'note',action:'restore',key:'legacy',version:1,ifVersion:2 }),/untrusted restore/)
+  assert.equal((await board.request('/notes/legacy')).version,2)
   const note = (action, ifVersion, extra) => write({ tool: 'note', key: 'pilot/feature-a', action, ifVersion, ...extra })
   assert.equal((await note('set',0,{ value:'demo' })).version,1)
   await note('delete',1)
@@ -190,8 +307,30 @@ test('loopback: signed writes, pinned group delivery, truncation, recovery and r
   receiver.keyId = prior
   administer(dataDir,'revoke',a.id,author.keyId)
   await assert.rejects(resumed.deliver(resumed.state.rows.sub,signal,true), /no longer trusted/)
+  await assert.rejects(resumed.deliver(resumed.state.rows.sub,signal,true), /no longer trusted/)
+  assert.deepEqual(resumed.state.rows.sub.rejections,{counts:{revoked:1},lastSeq:2,lastReason:'revoked'})
   assert.equal(inbox.length,2)
   assert.equal(resumed.state.rows.sub.next,1)
   await assert.rejects(post(), /inactive identity/)
-  assert.equal((await board.request('/health')).latest,2)
+  const before = resumed.state.rows.sub
+  const c = session('new-sender'), other = await enroll(c)
+  receiver.peers[c.id] = other.keyId
+  await board.run({tool:'post',identity:c.id,channel:'qa',to:b.id,body:'pending'},undefined,c)
+  const pendingRow = { ...row, id:'receiver-only',next:2 }
+  const pendingPage = await board.request('/messages',{query:{since:2,to:b.id}})
+  const selectedForB = await resumed.trustedPage(pendingRow,pendingPage,signal)
+  assert.equal(selectedForB.messages.length,1)
+  const held = { ...pendingRow,pending:{...selectedForB,id:'before-revocation'} }
+  resumed.put(held)
+  administer(dataDir,'revoke',b.id,receiver.keyId)
+  await board.run({tool:'post',identity:c.id,channel:'qa',to:b.id,body:'after'},undefined,c)
+  await assert.rejects(resumed.poll(pendingRow,signal),/receiver revoked/)
+  await assert.rejects(resumed.deliver(held,signal,true),/receiver revoked/)
+  assert.equal(resumed.state.rows[held.id],held)
+  await assert.rejects(resumed.control(b.id,{ action:'subscribe',since:0,channel:'new' },signal),/receiver revoked/)
+  await assert.rejects(resumed.deliver(before,signal,true),/receiver revoked/)
+  await assert.rejects(resumed.trustedPage(row,page,signal),/receiver revoked/)
+  assert.equal(resumed.state.rows.sub,before)
+  assert.equal(inbox.length,2)
+  assert.equal((await board.request('/health')).latest,4)
 })

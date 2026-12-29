@@ -127,7 +127,7 @@ function page(data, field, start, count) {
 export function createBoard(url, pilot) {
   const base = new URL(url)
   check(['http:', 'https:'].includes(base.protocol) && !base.username && !base.password && !base.search && !base.hash, 'Invalid board URL.')
-  async function request(path, { query = {}, method = 'GET', body, signal, timeout = 65_000 } = {}, agent) {
+  async function request(path, { query = {}, method = 'GET', body, signal, timeout = 65_000, restore } = {}, agent) {
     check(/^\/(?!\/)/.test(path), 'Expected absolute board path.')
     const target = new URL(base.href.replace(/\/$/, '') + path)
     for (const [key, value] of Object.entries(query)) {
@@ -137,7 +137,7 @@ export function createBoard(url, pilot) {
     const payload = body === undefined ? undefined : JSON.stringify(body)
     const headers = body === undefined ? {} : { 'content-type': 'application/json' }
     if (pilot && method !== 'GET') {
-      Object.assign(headers, await pilot.headers(request, agent, target, method, payload, signal))
+      Object.assign(headers, await pilot.headers(request, agent, target, method, payload, signal, restore))
       pilot.live(agent)
     }
     const res = await fetch(target, {
@@ -271,14 +271,15 @@ export function createBoard(url, pilot) {
       }
     }
     if (action === 'delete') return record(await write({ method: 'DELETE', query: lock }))
-    let value
+    let value, restore
     if (action === 'restore') {
       check(version !== undefined, 'Provide a historical version to restore.')
       const previous = await send(path, { query: { version } })
       check(previous.version === version && Object.hasOwn(previous, 'value'), 'Historical version has no recoverable value.')
+      if (pilot) restore = { note: previous, version }
       value = previous.value
     } else value = content(a.value, a.json)
-    const result = await write({ method: 'PUT', body: { ...lock, value } })
+    const result = await write({ method: 'PUT', body: { ...lock, value }, restore })
     delete result.value
     return record(result)
   }

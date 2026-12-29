@@ -7,6 +7,9 @@ const name = s => typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.t
 const encoded = (s, n) => typeof s === 'string' && s.length === n && Buffer.from(s, 'base64url').toString('base64url') === s
 const positive = n => Number.isSafeInteger(n) && n > 0
 const need = (ok, reason) => { if (!ok) throw Error(`Signed pilot: ${reason}`) }
+const pinned = (g, who) => name(who) && (who === g.identity ? g.keyId : g.peers && Object.hasOwn(g.peers, who) && g.peers[who])
+const proofMatches = (p, id, origin) => encoded(id, 43) && p?.key_id === id && p.origin === origin &&
+  encoded(p.nonce, 22) && encoded(p.signature, 86) && typeof p.time === 'string' && /^\d{13}$/.test(p.time)
 
 // Host provisioning only. The credential address never depends on tool arguments.
 export function bindingKey(profile, origin, sessionId) {
@@ -51,16 +54,50 @@ export function createPilot(ctx, origin) {
     return { identity, keyId }
   }
 
-  async function activeKey(request, identity, id, signal) {
-    const entry = await request(`/identities/${id}`, { signal, timeout: 15000 })
-    if (entry?.identity !== identity || entry.key_id !== id || entry.revoked_at != null || !encoded(entry.public_key, 59)) return null
+  async function activeKey(request, identity, id, signal, rejected = () => null) {
+    let entry
+    try { entry = await request(`/identities/${id}`, { signal, timeout: 15000 }) }
+    catch (e) {
+      if (e.status === 404) return rejected('unknown_key')
+      throw e
+    }
+    if (entry?.identity !== identity || entry.key_id !== id || !encoded(entry.public_key, 59)) return rejected('invalid_key')
+    if (entry.revoked_at != null) return rejected('revoked')
     const der = Buffer.from(entry.public_key, 'base64url')
-    if (hash(der) !== id) return null
-    const key = createPublicKey({ key: der, type: 'spki', format: 'der' })
-    return key.asymmetricKeyType === 'ed25519' && key.export({ type: 'spki', format: 'der' }).equals(der) ? key : null
+    if (hash(der) !== id) return rejected('invalid_key')
+    let key
+    try { key = createPublicKey({ key: der, type: 'spki', format: 'der' }) } catch { return rejected('invalid_key') }
+    return key.asymmetricKeyType === 'ed25519' && key.export({ type: 'spki', format: 'der' }).equals(der) ? key : rejected('invalid_key')
   }
 
-  async function headers(request, agent, target, method, payload, signal) {
+  async function receiver(request, agent, row, signal) {
+    const check = async () => {
+      const bound = await binding(agent, row.identity)
+      need(row.sessionId === agent.id && bound.keyId === row.keyId, 'subscription binding changed')
+    }
+    await check()
+    await activeKey(request, row.identity, row.keyId, signal, reason => {
+      throw Object.assign(Error(`Signed pilot: receiver ${reason}; delivery stopped`), { blocked: true })
+    })
+    await check()
+    signal?.throwIfAborted()
+  }
+
+  async function verifyRestore(request, agent, note, key, version, signal) {
+    const g = await grant(agent)
+    const p = note.proof, who = note.updated_by, id = pinned(g, who)
+    need(note.key === key && note.version === version && positive(version) && !Object.hasOwn(note, 'deleted') &&
+      Object.hasOwn(note, 'value') && proofMatches(p, id, origin) && p.method === 'PUT' &&
+      (p.if_version === null || p.if_version === 0 || (positive(p.if_version) && p.if_version + 1 === version)),
+    'untrusted restore source or version')
+    const pub = await activeKey(request, who, id, signal)
+    const fields = ['bb-note-v1', origin, who, id, p.time, p.nonce, 'PUT', key, p.if_version, note.value]
+    need(pub && verify(null, Buffer.from(JSON.stringify(fields)), pub, Buffer.from(p.signature, 'base64url')), 'inactive or invalid restore source')
+    const latest = await grant(agent)
+    need(latest.keyId === g.keyId && latest.identity === g.identity && pinned(latest, who) === id, 'restore binding changed')
+  }
+
+  async function headers(request, agent, target, method, payload, signal, restore) {
     need(target.origin === origin, 'wrong origin')
     const post = method === 'POST' && target.pathname === '/messages'
     need(post || (['PUT','DELETE'].includes(method) && target.pathname.startsWith('/notes/')), 'unsupported mutation')
@@ -70,6 +107,10 @@ export function createPilot(ctx, origin) {
     const cap = (await request('/health', { signal, timeout: 15000 }))?.capabilities
     need(cap?.signed_requests === true && cap[post ? 'signed_messages' : 'signed_notes'] === true, 'required signing capability unavailable')
     need(await activeKey(request, identity, keyId, signal), 'inactive identity')
+    if (restore) {
+      need(method === 'PUT' && JSON.stringify(body.value) === JSON.stringify(restore.note.value), 'restore content changed')
+      await verifyRestore(request, agent, restore.note, decodeURIComponent(target.pathname.slice(7)), restore.version, signal)
+    }
     const g = await grant(agent)
     need(g.identity === identity && g.keyId === keyId, 'binding changed')
     let privateKey
@@ -91,24 +132,26 @@ export function createPilot(ctx, origin) {
   }
 
   // A pin is an independent host decision, not a value learned from this page.
-  async function verifyItem(request, agent, row, m, signal) {
+  async function verifyItem(request, agent, row, m, signal, rejected = () => null) {
     const g = await grant(agent)
     need(row.sessionId === agent.id && row.identity === g.identity && row.keyId === g.keyId, 'subscription binding changed')
     const p = m.proof
-    const id = name(m.from) && g.peers && Object.hasOwn(g.peers, m.from) && g.peers[m.from]
-    if (!encoded(id,43) || p?.key_id !== id || p.origin !== origin || !encoded(p.nonce,22) || !encoded(p.signature,86) ||
-        typeof p.time !== 'string' || !/^\d{13}$/.test(p.time) || m.body == null || !name(m.channel) || !positive(m.seq) ||
-        !(m.reply_to === null || positive(m.reply_to))) return null
+    const id = pinned(g, m.from)
+    if (!p) return rejected('unsigned')
+    if (!encoded(id,43)) return rejected('unpinned')
+    if (!proofMatches(p, id, origin) || m.body == null || !name(m.channel) || !positive(m.seq) ||
+        !(m.reply_to === null || positive(m.reply_to))) return rejected('invalid_proof')
     const recipients = names(m.recipients ?? m.to)
     if (!recipients || (m.recipients !== undefined && !Array.isArray(m.recipients)) ||
-        (m.to !== (recipients.join(',') || null) && !(m.to === row.identity && recipients.includes(row.identity)))) return null
+        (m.to !== (recipients.join(',') || null) && !(m.to === row.identity && recipients.includes(row.identity)))) return rejected('invalid_routing')
     const data = JSON.stringify(['bb-message-v1', origin, m.from, id, p.time, p.nonce, m.channel, recipients, m.reply_to, m.body])
-    const key = await activeKey(request, m.from, id, signal)
-    if (!key || !verify(null, Buffer.from(data), key, Buffer.from(p.signature, 'base64url'))) return null
+    const key = await activeKey(request, m.from, id, signal, rejected)
+    if (!key) return null
+    if (!verify(null, Buffer.from(data), key, Buffer.from(p.signature, 'base64url'))) return rejected('invalid_signature')
     const latest = await grant(agent)
     need(latest.identity === row.identity && latest.keyId === row.keyId && latest.peers &&
       Object.hasOwn(latest.peers, m.from) && latest.peers[m.from] === id, 'peer or session binding changed')
     return { seq: m.seq, keyId: id, digest: hash(data) }
   }
-  return { live, binding, headers, verifyItem }
+  return { live, binding, headers, verifyItem, receiver }
 }

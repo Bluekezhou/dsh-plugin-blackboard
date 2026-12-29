@@ -53,6 +53,12 @@ export function selectPage(row, page, project = noticeItem) {
   return { messages, next: page.next }
 }
 
+function refused(previous, reason, seq) {
+  const counts = { ...previous?.counts }
+  counts[reason] = (counts[reason] ?? 0) + 1
+  return { counts, lastSeq: seq, lastReason: reason }
+}
+
 export class Listener {
   constructor(ctx, board, url, { batchMs = 900, retryMs = 1000, pilot } = {}) {
     this.pilot = pilot
@@ -109,6 +115,11 @@ export class Listener {
     const { action, id, allChannels = false, identity = this.state.identities[sessionId], since,
       broadcast = !allChannels, once = false, manualAck = false, from, replyTo, delivery = 'wake' } = args
     if (action === 'list') return { identity, subscriptions: this.list(sessionId), wakeLimit }
+    if (this.pilot && ['ack','resume','queue','wake'].includes(action)) {
+      const before = this.owned(id, sessionId)
+      await this.trustedTarget(before, signal)
+      if (this.state.rows[id] !== before) throw Error('Subscription changed during authorization')
+    }
     if (action === 'bind') {
       this.save({ identities: { ...this.state.identities, [sessionId]: label(identity) } })
       return { identity }
@@ -140,13 +151,20 @@ export class Listener {
       r.broadcast === broadcast && r.from === from && r.replyTo === replyTo)
     const existing = find()
     if (existing && bound && bound.keyId !== existing.keyId) throw Error('Subscription binding changed; unsubscribe and re-enroll')
-    if (existing) return { existing: true, subscription: this.view(existing), note: 'Same filters; original delivery and acknowledgment settings retained.' }
+    if (existing) {
+      if (bound) await this.trustedTarget(existing, signal)
+      return { existing: true, subscription: this.view(existing), note: 'Same filters; original delivery and acknowledgment settings retained.' }
+    }
     const next = since ?? (await this.board.request('/health', { signal })).latest
     signal?.throwIfAborted()
     if (!seq(next)) throw Error('Invalid starting cursor')
     if (find() || this.archived(sessionId) || this.list(sessionId).length >= 16) throw Error('Duplicate, archived or subscription limit reached. List subscriptions.')
     const row = { id: randomUUID(), sessionId, identity, channel, allChannels, next, delivery, broadcast, from, replyTo, once, manualAck, paused: false }
-    if (bound) row.keyId = bound.keyId
+    if (bound) {
+      row.keyId = bound.keyId
+      await this.trustedTarget(row, signal)
+      if (find() || this.list(sessionId).length >= 16) throw Error('Duplicate or subscription limit reached')
+    }
     this.put(row, { identities: { ...this.state.identities, [sessionId]: this.state.identities[sessionId] ?? identity } })
     this.restart(row.id)
     return { subscription: this.view(row) }
@@ -162,7 +180,7 @@ export class Listener {
       const rows = { ...this.state.rows }
       delete rows[id]
       this.save({ rows })
-    } else if (['pause','resume'].includes(action)) this.put({ ...row, paused: action === 'pause' })
+    } else if (['pause','resume'].includes(action)) this.put({ ...row, paused: action === 'pause', blockedReason: action === 'resume' ? undefined : row.blockedReason })
     else if (['wake','queue'].includes(action)) this.put({ ...row, delivery: action })
     else throw Error('Invalid subscription action')
     this.restart(id)
@@ -195,6 +213,11 @@ export class Listener {
       } catch (e) {
         if (signal.aborted) return
         this.errors.set(id, String(e.message).slice(0, 200))
+        if (e.blocked) {
+          this.workers.delete(id)
+          this.put({ ...this.state.rows[id], paused: true, blockedReason: e.message })
+          return
+        }
         await delay(retry, null, { signal }).catch(() => {})
         retry = Math.min(60000, retry * 2)
       }
@@ -203,32 +226,42 @@ export class Listener {
   async trustedTarget(row, signal) {
     if (!this.ctx.agents.get(row.sessionId) && !this.archived(row.sessionId)) await this.ctx.get('sessionController')?.resolveAgent(row.sessionId)
     const target = this.ctx.agents.get(row.sessionId)
-    const bound = await this.pilot.binding(target, row.identity)
-    signal.throwIfAborted()
-    if (bound.keyId !== row.keyId) throw Error('Subscription binding changed; re-enroll')
+    await this.pilot.receiver(this.board.request, target, row, signal)
     return target
   }
   async trustedPage(row, page, signal) {
     // Apply routing first, but do not let an unsigned message consume once.
     const raw = selectPage({ ...row, once: false }, page, m => m)
-    if (!raw.messages.length) return raw
     const target = await this.trustedTarget(row, signal)
     const messages = []
+    let rejections = row.rejections
     for (const item of raw.messages) {
-      const ref = await this.pilot.verifyItem(this.board.request, target, row, item, signal)
+      const ref = await this.pilot.verifyItem(this.board.request, target, row, item, signal, reason => {
+        rejections = refused(rejections, reason, item.seq)
+        return null
+      })
       if (!ref) continue
       messages.push(ref)
-      if (row.once) return { messages, next: item.seq }
+      if (row.once) return { messages, next: item.seq, rejections }
     }
-    return { messages, next: raw.next }
+    return { messages, next: raw.next, rejections }
   }
   async verifiedNotices(row, target, signal) {
     const items = []
     for (const ref of row.pending.messages) {
       if (!seq(ref.seq) || ref.seq <= row.next || ref.seq > row.pending.next) throw Error('Invalid signed checkpoint')
       const m = await this.board.request(`/messages/${ref.seq}`, { signal, timeout: 15000 })
-      const fresh = await this.pilot.verifyItem(this.board.request, target, row, m, signal)
-      if (!fresh || fresh.seq !== ref.seq || fresh.keyId !== ref.keyId || fresh.digest !== ref.digest) throw Error('Signed checkpoint no longer trusted; delivery blocked')
+      let reason = 'checkpoint_mismatch'
+      const fresh = await this.pilot.verifyItem(this.board.request, target, row, m, signal, why => { reason = why; return null })
+      if (!fresh || fresh.seq !== ref.seq || fresh.keyId !== ref.keyId || fresh.digest !== ref.digest) {
+        signal.throwIfAborted()
+        const current = this.state.rows[row.id]
+        if (current === row && !row.pending.refusedSeqs?.includes(ref.seq)) {
+          const pending = { ...row.pending, refusedSeqs: [...(row.pending.refusedSeqs ?? []), ref.seq] }
+          this.put({ ...row, pending, rejections: refused(row.rejections, reason, ref.seq) })
+        }
+        throw Error(`Signed checkpoint no longer trusted; delivery blocked: ${reason}`)
+      }
       items.push(m)
     }
     const { messages } = selectPage(row, { messages: items, next: row.pending.next }, (m, all) => ({
@@ -244,24 +277,29 @@ export class Listener {
         direct_only: row.broadcast === false ? 1 : undefined, wait, limit } })
     const start = Date.now()
     const first = await read(row.next, 45, 8)
-    let { messages, next } = this.pilot ? await this.trustedPage(row, first, signal) : selectPage(row, first)
+    let { messages, next, rejections } = this.pilot ? await this.trustedPage(row, first, signal) : selectPage(row, first)
     signal.throwIfAborted()
     if (!messages.length) {
-      if (next !== row.next) this.put({ ...row, next })
+      if (next !== row.next) {
+        if (this.pilot) await this.trustedTarget(row, signal)
+        this.put({ ...row, next, rejections })
+      }
       if (Date.now() - start < 300) await delay(300, null, { signal })
       return
     }
     if (!row.once && messages.length < 8 && this.batchMs) {
       await delay(this.batchMs, null, { signal })
       const second = await read(next, 0, 8 - messages.length)
-      const more = this.pilot ? await this.trustedPage({ ...row, next }, second, signal) : selectPage({ ...row, next }, second)
+      const more = this.pilot ? await this.trustedPage({ ...row, next, rejections }, second, signal) : selectPage({ ...row, next }, second)
       signal.throwIfAborted()
       messages.push(...more.messages)
       next = more.next
+      rejections = more.rejections
     }
     const pending = { id: randomUUID(), next, messages }
-    this.put({ ...row, pending })
-    await this.deliver({ ...row, pending }, signal, false)
+    const checkpoint = { ...row, pending, rejections }
+    this.put(checkpoint)
+    await this.deliver(checkpoint, signal, false)
   }
   async deliver(row, signal, recovering) {
     const { id, sessionId, pending } = row
@@ -272,6 +310,7 @@ export class Listener {
     }
     signal.throwIfAborted()
     if (!main(target) || target.id !== sessionId || this.archived(sessionId)) throw Error('Session unavailable')
+    if (this.pilot) await this.pilot.receiver(this.board.request, target, row, signal)
     if (this.state.rows[id]?.pending?.id !== pending.id || pending.next <= row.next) throw Error('Stale delivery checkpoint')
     // Only scan on an ambiguous checkpoint, never for normal deliveries.
     let seen = false
@@ -285,6 +324,7 @@ export class Listener {
       const messages = this.pilot ? await this.verifiedNotices(row, target, signal) : pending.messages ?? JSON.parse(pending.text.slice(pending.text.indexOf('\n') + 1)).messages
         .map(({ seq, from }) => ({ seq, from: namePattern.test(from) ? from : '?' }))
       if (this.pilot) {
+        await this.pilot.receiver(this.board.request, target, row, signal)
         signal.throwIfAborted()
         this.pilot.live(target)
         if (this.state.rows[id]?.pending?.id !== pending.id) throw Error('Stale signed checkpoint')
@@ -314,6 +354,7 @@ export class Listener {
       this.notices.set(target, { id: pending.id, batches })
     }
     if (!await this.ctx.sessions.flush(target.session)) throw Error('Awaiting durable inbox checkpoint')
+    if (this.pilot) await this.pilot.receiver(this.board.request, target, row, signal)
     signal.throwIfAborted()
     if (row.once && !row.manualAck) this.manage(id, 'unsubscribe')
     else {
