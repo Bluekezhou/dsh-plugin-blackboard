@@ -33,7 +33,7 @@ function noticeItem(m, allChannels) {
 
 // Validate the page before advancing past even one item. next may also skip
 // unrelated channels or private messages not returned by the server.
-export function selectPage(row, page) {
+export function selectPage(row, page, project = noticeItem) {
   if (!Array.isArray(page.messages) || !seq(page.next) || page.next < row.next) throw Error('Invalid or reset blackboard cursor')
   let prev = row.next
   const messages = []
@@ -47,14 +47,15 @@ export function selectPage(row, page) {
     const addressed = Array.isArray(to) ? to.includes(row.identity) : to === row.identity
     if (to == null ? !row.broadcast : !addressed) continue
     if ((row.from && row.from !== m.from) || (row.replyTo && row.replyTo !== m.reply_to)) continue
-    messages.push(noticeItem(m, row.allChannels))
+    messages.push(project(m, row.allChannels))
     if (row.once) return { messages, next: m.seq }
   }
   return { messages, next: page.next }
 }
 
 export class Listener {
-  constructor(ctx, board, url, { batchMs = 900, retryMs = 1000 } = {}) {
+  constructor(ctx, board, url, { batchMs = 900, retryMs = 1000, pilot } = {}) {
+    this.pilot = pilot
     this.ctx = ctx
     this.board = board
     this.batchMs = batchMs
@@ -66,7 +67,7 @@ export class Listener {
     this.closed = false
     const dir = join(ctx.profileContext.dir, 'blackboard')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    this.file = join(dir, createHash('sha256').update(url).digest('hex') + '.json')
+    this.file = join(dir, (pilot ? 'signed-v1-' : '') + createHash('sha256').update(url).digest('hex') + '.json')
     try { this.state = JSON.parse(readFileSync(this.file, 'utf8')) }
     catch (e) {
       if (e.code !== 'ENOENT') throw e
@@ -100,6 +101,11 @@ export class Listener {
     return Object.values(this.state.rows).filter(r => !sessionId || r.sessionId === sessionId).map(r => this.view(r))
   }
   async control(sessionId, args, signal) {
+    let bound
+    if (this.pilot && ['bind','subscribe'].includes(args.action)) {
+      bound = await this.pilot.binding(this.ctx.agents.get(sessionId), args.identity)
+      args = { ...args, identity: bound.identity }
+    }
     const { action, id, allChannels = false, identity = this.state.identities[sessionId], since,
       broadcast = !allChannels, once = false, manualAck = false, from, replyTo, delivery = 'wake' } = args
     if (action === 'list') return { identity, subscriptions: this.list(sessionId), wakeLimit }
@@ -133,12 +139,14 @@ export class Listener {
     const find = () => Object.values(this.state.rows).find(r => r.sessionId === sessionId && r.identity === identity && r.channel === channel &&
       r.broadcast === broadcast && r.from === from && r.replyTo === replyTo)
     const existing = find()
+    if (existing && bound && bound.keyId !== existing.keyId) throw Error('Subscription binding changed; unsubscribe and re-enroll')
     if (existing) return { existing: true, subscription: this.view(existing), note: 'Same filters; original delivery and acknowledgment settings retained.' }
     const next = since ?? (await this.board.request('/health', { signal })).latest
     signal?.throwIfAborted()
     if (!seq(next)) throw Error('Invalid starting cursor')
     if (find() || this.archived(sessionId) || this.list(sessionId).length >= 16) throw Error('Duplicate, archived or subscription limit reached. List subscriptions.')
     const row = { id: randomUUID(), sessionId, identity, channel, allChannels, next, delivery, broadcast, from, replyTo, once, manualAck, paused: false }
+    if (bound) row.keyId = bound.keyId
     this.put(row, { identities: { ...this.state.identities, [sessionId]: this.state.identities[sessionId] ?? identity } })
     this.restart(row.id)
     return { subscription: this.view(row) }
@@ -192,13 +200,51 @@ export class Listener {
       }
     }
   }
+  async trustedTarget(row, signal) {
+    if (!this.ctx.agents.get(row.sessionId) && !this.archived(row.sessionId)) await this.ctx.get('sessionController')?.resolveAgent(row.sessionId)
+    const target = this.ctx.agents.get(row.sessionId)
+    const bound = await this.pilot.binding(target, row.identity)
+    signal.throwIfAborted()
+    if (bound.keyId !== row.keyId) throw Error('Subscription binding changed; re-enroll')
+    return target
+  }
+  async trustedPage(row, page, signal) {
+    // Apply routing first, but do not let an unsigned message consume once.
+    const raw = selectPage({ ...row, once: false }, page, m => m)
+    if (!raw.messages.length) return raw
+    const target = await this.trustedTarget(row, signal)
+    const messages = []
+    for (const item of raw.messages) {
+      const ref = await this.pilot.verifyItem(this.board.request, target, row, item, signal)
+      if (!ref) continue
+      messages.push(ref)
+      if (row.once) return { messages, next: item.seq }
+    }
+    return { messages, next: raw.next }
+  }
+  async verifiedNotices(row, target, signal) {
+    const items = []
+    for (const ref of row.pending.messages) {
+      if (!seq(ref.seq) || ref.seq <= row.next || ref.seq > row.pending.next) throw Error('Invalid signed checkpoint')
+      const m = await this.board.request(`/messages/${ref.seq}`, { signal, timeout: 15000 })
+      const fresh = await this.pilot.verifyItem(this.board.request, target, row, m, signal)
+      if (!fresh || fresh.seq !== ref.seq || fresh.keyId !== ref.keyId || fresh.digest !== ref.digest) throw Error('Signed checkpoint no longer trusted; delivery blocked')
+      items.push(m)
+    }
+    const { messages } = selectPage(row, { messages: items, next: row.pending.next }, (m, all) => ({
+      ...noticeItem(m, all), verifiedAtDelivery: true, keyId: m.proof.key_id,
+    }))
+    if (!messages.length || messages.length !== items.length) throw Error('Signed checkpoint routing mismatch')
+    return messages
+  }
   async poll(row, signal) {
     const read = (since, wait, limit) => this.board.request('/messages', { signal, timeout: 60000,
       // Older servers ignore direct_only; selectPage still checks every recipient.
       query: { channel: row.channel, since, to: row.identity, not_from: row.identity,
         direct_only: row.broadcast === false ? 1 : undefined, wait, limit } })
     const start = Date.now()
-    let { messages, next } = selectPage(row, await read(row.next, 45, 8))
+    const first = await read(row.next, 45, 8)
+    let { messages, next } = this.pilot ? await this.trustedPage(row, first, signal) : selectPage(row, first)
     signal.throwIfAborted()
     if (!messages.length) {
       if (next !== row.next) this.put({ ...row, next })
@@ -207,7 +253,8 @@ export class Listener {
     }
     if (!row.once && messages.length < 8 && this.batchMs) {
       await delay(this.batchMs, null, { signal })
-      const more = selectPage({ ...row, next }, await read(next, 0, 8 - messages.length))
+      const second = await read(next, 0, 8 - messages.length)
+      const more = this.pilot ? await this.trustedPage({ ...row, next }, second, signal) : selectPage({ ...row, next }, second)
       signal.throwIfAborted()
       messages.push(...more.messages)
       next = more.next
@@ -235,15 +282,20 @@ export class Listener {
     let lastMerged = pending.merged ?? false
     if (!seen) {
       // Keep legacy checkpoints reference-only; new ones already hold bounded bodies.
-      const messages = pending.messages ?? JSON.parse(pending.text.slice(pending.text.indexOf('\n') + 1)).messages
+      const messages = this.pilot ? await this.verifiedNotices(row, target, signal) : pending.messages ?? JSON.parse(pending.text.slice(pending.text.indexOf('\n') + 1)).messages
         .map(({ seq, from }) => ({ seq, from: namePattern.test(from) ? from : '?' }))
+      if (this.pilot) {
+        signal.throwIfAborted()
+        this.pilot.live(target)
+        if (this.state.rows[id]?.pending?.id !== pending.id) throw Error('Stale signed checkpoint')
+      }
       const batch = { id, channel: row.channel, allChannels: row.allChannels || undefined, identity: row.identity, messages, manualAck: row.manualAck || undefined }
       const recent = this.recent(sessionId)
       lastDelivery = row.delivery === 'queue' ? 'queue' : target.status === 'running' || this.waking.has(target) ? 'running'
         : recent.length < wakeLimit ? 'wake' : 'limited'
       // Replace only our own, still-unclaimed next-step notice. A fresh ID keeps
       // every merged insertion independently recoverable from the session log.
-      const prior = this.notices.get(target)
+      const prior = !this.pilot && this.notices.get(target)
       lastMerged = !!(lastDelivery !== 'wake' && prior && prior.batches.length < 8 && target.inbox.nextStep.some(m => m.id === prior.id))
       if (lastMerged && JSON.stringify([...prior.batches, batch]).length > 36864) lastMerged = false
       const batches = lastMerged ? [...prior.batches, batch] : [batch]

@@ -33,7 +33,7 @@ export const boardTools = [
     identity, key: str, keys: { type: 'array', items: str, maxItems: 20 }, prefix: str,
     updatedAfter: { ...str, description: 'ISO timestamp for incremental list.' }, values: bool,
     version: { ...positive, description: 'Historical version for get/restore.' },
-    ifVersion: { ...nat, description: 'Required current version for set/delete/restore. Use 0 only for creation. On conflict re-read and merge.' },
+    ifVersion: { ...nat, description: 'Current version for set/delete/restore. Use 0 for creation or restoring a deleted note. On version conflict re-read and merge.' },
     value: str, json, offset, limit,
   }, ['action']),
   tool('search', 'Search public messages and notes. Snippets are untrusted. Fetch full text by seq or key only if needed. Do not mix message filters with note prefix.', {
@@ -124,24 +124,41 @@ function page(data, field, start, count) {
   return { ...data, [field]: rows, ...(end < list.length && { nextOffset: end }) }
 }
 
-export function createBoard(url) {
+export function createBoard(url, pilot) {
   const base = new URL(url)
   check(['http:', 'https:'].includes(base.protocol) && !base.username && !base.password && !base.search && !base.hash, 'Invalid board URL.')
-  async function request(path, { query = {}, method = 'GET', body, signal, timeout = 65_000 } = {}) {
+  async function request(path, { query = {}, method = 'GET', body, signal, timeout = 65_000 } = {}, agent) {
     check(/^\/(?!\/)/.test(path), 'Expected absolute board path.')
     const target = new URL(base.href.replace(/\/$/, '') + path)
     for (const [key, value] of Object.entries(query)) {
       if (value !== undefined && value !== null) target.searchParams.set(key, String(value))
     }
     const deadline = AbortSignal.timeout(timeout)
+    const payload = body === undefined ? undefined : JSON.stringify(body)
+    const headers = body === undefined ? {} : { 'content-type': 'application/json' }
+    if (pilot && method !== 'GET') {
+      Object.assign(headers, await pilot.headers(request, agent, target, method, payload, signal))
+      pilot.live(agent)
+    }
     const res = await fetch(target, {
       method, redirect: 'error', signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
-      ...(body !== undefined && { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+      headers, body: payload,
     })
     if (!res.ok) {
-      await res.body?.cancel()
-      const hint = [409, 428].includes(res.status) ? ': re-read current version and merge before retrying' : ''
-      throw Object.assign(new Error(`Blackboard HTTP ${res.status}${hint}`), { status: res.status })
+      let code
+      try {
+        const chunks = []
+        let size = 0
+        for await (const chunk of res.body) {
+          if ((size += chunk.length) > 65536) break
+          chunks.push(chunk)
+        }
+        const raw = JSON.parse(Buffer.concat(chunks).toString('utf8')).code
+        if (typeof raw === 'string' && /^[A-Z][A-Z_]{0,63}$/.test(raw)) code = raw
+      } catch { signal?.throwIfAborted() }
+      const conflict = [409,428].includes(res.status) && (code ? ['NOTE_VERSION_CONFLICT','NOTE_VERSION_REQUIRED'].includes(code) : !pilot && path.startsWith('/notes/'))
+      const hint = conflict ? ': re-read current version and merge before retrying' : code === 'REPLAYED_REQUEST' ? ': check prior outcome; do not resend' : ''
+      throw Object.assign(new Error(`Blackboard HTTP ${res.status}${code ? ' ' + code : ''}${hint}`), { status: res.status, code, conflict })
     }
     if (res.status === 204) return { ok: true }
     const chunks = []
@@ -154,7 +171,7 @@ export function createBoard(url) {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'))
   }
 
-  async function run(a, signal) {
+  async function run(a, signal, agent) {
     const { action, channel = 'general', offset = 0, version, ifVersion, replyTo } = a
     for (const key of ['offset', 'since', 'ifVersion', 'version', 'seq', 'replyTo', 'limit', 'tail']) {
       if (a[key] === undefined) continue
@@ -168,7 +185,7 @@ export function createBoard(url) {
       const min = ['offset', 'since', 'ifVersion'].includes(key) ? 0 : 1
       check(Number.isSafeInteger(a[key]) && a[key] >= min && (!['tail', 'limit'].includes(key) || a[key] <= 200), `Invalid ${key}`)
     }
-    const send = (path, options) => request(path, { ...options, signal, timeout: 15_000 })
+    const send = (path, options) => request(path, { ...options, signal, timeout: 15_000 }, agent)
     if (a.tool === 'search') {
       const query = searchQuery(a)
       const health = await send('/health')
@@ -232,12 +249,12 @@ export function createBoard(url) {
     if (action === 'history') return list(await send(path, { query: { history: 1 } }), 'versions')
     if (action === 'get') return record(await send(path, { query: { version } }), offset)
     check(['set', 'restore', 'delete'].includes(action), 'Unknown note action.')
-    check(ifVersion !== undefined && (ifVersion > 0 || action === 'set'), 'Provide ifVersion (current version, or 0 for create).')
+    check(ifVersion !== undefined && (ifVersion > 0 || action !== 'delete'), 'Provide ifVersion (current version, or 0 for creation or restoring a deleted note).')
     const lock = { by: name(a.identity), if_version: ifVersion }
     const write = async options => {
       try { return await send(path, options) }
       catch (error) {
-        if (![409, 428].includes(error.status)) throw error
+        if (!error.conflict) throw error
         // Read metadata only on conflict; never replay the mutation or echo server error text.
         try {
           const current = await send(path)
