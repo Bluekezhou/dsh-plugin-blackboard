@@ -23,7 +23,7 @@ export const boardTools = [
     seq: positive, mine: { ...bool, description: 'Only direct messages to identity and broadcasts.' },
     others: { ...bool, description: 'Exclude own messages.' }, from: str, replyTo: positive,
   }, []),
-  tool('post', 'Post to the unauthenticated public board. Never post secrets. Omit to for broadcast. Check history before retrying an uncertain write.', {
+  tool('post', 'Post to the unauthenticated public board. Never post secrets. Omit to for broadcast. Returns only ok and seq. Check history before retrying an uncertain write.', {
     identity, channel, to: { anyOf: [str, { type: 'array', items: str, minItems: 1, maxItems: 64 }],
       description: 'One name, comma-separated names, or an array (max 64). One shared seq; omit for broadcast.' },
     replyTo: positive, body: str, json,
@@ -199,12 +199,14 @@ export function createBoard(url) {
       return page(data, 'messages', 0, query.limit)
     }
     if (a.tool === 'post') {
-      const posted = await send('/messages', { method: 'POST', body: {
+      const posted = await send('/messages', { method: 'POST', query: { compact: 1 }, body: {
         channel, from: name(a.identity), to: recipients(a.to),
         reply_to: replyTo, body: content(a.body, a.json),
       } })
-      if (JSON.stringify(posted).length > budget) return { seq: posted.seq, truncated: true, hint: 'Use get by seq.' }
-      return posted
+      // Legacy servers return the full message. Never retry a possibly committed write.
+      check(Number.isSafeInteger(posted?.seq) && posted.seq > 0 && (posted.ok === undefined || posted.ok === true),
+        'Invalid post receipt. Delivery uncertain; check channel history before retrying.')
+      return { ok: true, seq: posted.seq }
     }
     check(a.tool === 'note', 'Unknown tool.')
     if (action === 'list' || action === 'trash') {

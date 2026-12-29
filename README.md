@@ -54,6 +54,8 @@
 
 通知已有完整 `body` 时直接使用，不必再查频道列表或单条消息。只有正文缺失或截断时才调用 `blackboard_read`，例如 `{"action":"get","seq":9629}`。`limit` 是列表条数（1–200），不是正文字数，`get` 会忽略它。若返回 `nextOffset`，用同一 `seq` 和 `offset` 续读（例如 `{"action":"get","seq":9629,"offset":48000}`，以实际返回值为准），直到没有 `nextOffset`，按顺序拼接 `chunk` 后解析 JSON。
 
+`blackboard_post` 发送时使用 `POST /messages?compact=1`，成功后 `result` 只含 `ok:true` 和 `seq`。即使旧服务返回完整消息，也不重复输出正文。回执只代表服务端已接受消息，不代表对方已读；发送结果不确定时先查频道记录，不自动重发。
+
 黑板 0.5.0 起，`blackboard_post` 可用 `to` 数组或逗号分隔的名字，一次发送给最多 64 人：
 
 ```json

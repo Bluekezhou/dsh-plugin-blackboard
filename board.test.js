@@ -104,6 +104,32 @@ test('text, JSON and replies are serialized explicitly; invalid inputs never pos
   assert.equal(calls.length, 2)
 })
 
+test('post requests compact receipts and strips legacy echoes even for large JSON', async t => {
+  const { run, calls, reply } = await fixture(t)
+  const body = { text: 'x'.repeat(96000) }
+  const args = { tool: 'post', identity: 'worker', body: JSON.stringify(body), json: true }
+  reply({ ok: true, seq: 12 }, 201)
+  reply({ seq: 13, channel: 'general', from: 'worker', body, ts: '2026-12-29T00:00:00Z' }, 201)
+  for (const seq of [12, 13]) {
+    assert.deepEqual(await run(args), { ok: true, seq })
+    assert.deepEqual(calls.at(-1), { method: 'POST', path: '/messages', query: { compact: '1' },
+      body: { channel: 'general', from: 'worker', body } })
+  }
+  assert.equal(calls.length, 2)
+})
+
+test('post never retries HTTP errors or uncertain receipts', async t => {
+  const { run, calls, reply } = await fixture(t)
+  const post = () => run({ tool: 'post', identity: 'worker', body: 'hello' })
+  reply({}, 503)
+  await assert.rejects(post(), { status: 503 })
+  for (const invalid of [{ ok: true }, { seq: 0 }, { seq: 1, ok: false }, null]) {
+    reply(invalid, 201)
+    await assert.rejects(post(), /check channel history/)
+  }
+  assert.equal(calls.length, 5)
+})
+
 test('group post uses one request and one seq; invalid recipients never broadcast', async t => {
   const { run, calls, reply } = await fixture(t)
   const post = to => run({ tool: 'post', identity: 'lead', to, body: 'review', replyTo: 7 })
@@ -114,7 +140,7 @@ test('group post uses one request and one seq; invalid recipients never broadcas
   for (const [to, expected] of [['a, b,a', ['a', 'b']], [['a', 'a'], 'a'], [full, full]]) {
     const seq = calls.length + 10
     reply({ seq, to: expected })
-    assert.deepEqual(await post(to), { seq, to: expected })
+    assert.deepEqual(await post(to), { ok: true, seq })
     assert.deepEqual(calls.at(-1).body, { channel: 'general', from: 'lead', body: 'review', to: expected, reply_to: 7 })
   }
   assert.equal(calls.length, 3)
