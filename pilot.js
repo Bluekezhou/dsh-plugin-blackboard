@@ -1,4 +1,4 @@
-import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { main } from './listener.js'
 
@@ -6,7 +6,8 @@ const hash = data => createHash('sha256').update(data).digest('base64url')
 const name = s => typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(s)
 const encoded = (s, n) => typeof s === 'string' && s.length === n && Buffer.from(s, 'base64url').toString('base64url') === s
 const positive = n => Number.isSafeInteger(n) && n > 0
-const need = (ok, reason) => { if (!ok) throw Error(`Signed pilot: ${reason}`) }
+class PilotError extends Error {}
+const need = (ok, reason) => { if (!ok) throw new PilotError(`Signed pilot: ${reason}`) }
 const pinned = (g, who) => name(who) && (who === g.identity ? g.keyId : g.peers && Object.hasOwn(g.peers, who) && g.peers[who])
 const proofMatches = (p, id, origin) => encoded(id, 43) && p?.key_id === id && p.origin === origin &&
   encoded(p.nonce, 22) && encoded(p.signature, 86) && typeof p.time === 'string' && /^\d{13}$/.test(p.time)
@@ -113,6 +114,11 @@ export function createPilot(ctx, origin) {
     }
     const g = await grant(agent)
     need(g.identity === identity && g.keyId === keyId, 'binding changed')
+    return signHeaders(g, target, method, payload, body)
+  }
+
+  function signHeaders(g, target, method, payload, body) {
+    const { identity, keyId } = g
     let privateKey
     try { privateKey = createPrivateKey(g.privatePem) } catch { throw Error('Signed pilot: unavailable signing key') }
     need(privateKey.asymmetricKeyType === 'ed25519' && hash(createPublicKey(privateKey).export({ type: 'spki', format: 'der' })) === keyId, 'key mismatch')
@@ -120,7 +126,8 @@ export function createPilot(ctx, origin) {
     const signature = (domain, ...fields) => sign(null, Buffer.from(JSON.stringify([domain, origin, identity, keyId, time, nonce, ...fields])), privateKey).toString('base64url')
     const out = { 'x-bb-origin': origin, 'x-bb-identity': identity, 'x-bb-key-id': keyId, 'x-bb-time': time, 'x-bb-nonce': nonce,
       'x-bb-signature': signature('bb-v1', method, target.pathname + target.search, hash(payload ?? '')) }
-    if (post) {
+    if (target.pathname === '/identities/register') return out
+    if (method === 'POST') {
       const recipients = names(body.to)
       need(recipients && name(body.channel), 'invalid message routing')
       out['x-bb-message-signature'] = signature('bb-message-v1', body.channel, recipients, body.reply_to ?? null, body.body)
@@ -153,5 +160,89 @@ export function createPilot(ctx, origin) {
       Object.hasOwn(latest.peers, m.from) && latest.peers[m.from] === id, 'peer or session binding changed')
     return { seq: m.seq, keyId: id, digest: hash(data) }
   }
-  return { live, binding, headers, verifyItem, receiver }
+  // Owner command only: no enrollment/approval operation in the model tool registry.
+  async function administer(request, agent, input, signal) {
+    live(agent)
+    const [op, arg, fp, ...extra] = input.trim().split(/\s+/)
+    const key = bindingKey(profile, origin, agent.id)
+    const store = ctx.get('credentials')
+    const scope = { profile, origin, sessionId: agent.id }
+    const checked = record => {
+      const g = record?.payload
+      need(record?.kind === 'grant' && g?.profile === profile && g.origin === origin && g.sessionId === agent.id &&
+        name(g.identity) && encoded(g.keyId,43), 'missing or invalid local binding')
+      return g
+    }
+    const update = async mutate => checked(await store.modifyRecord(key, async record => {
+      live(agent); signal.throwIfAborted()
+      const payload = mutate(record === undefined ? undefined : checked(record))
+      return payload ? {kind:'grant', payload} : undefined
+    }))
+    const info = g => `${g.identity} ${g.keyId} · ${g.disabled ? 'disabled' : g.approved ? 'locally enabled' : 'pending'} · ${origin}`
+    need(!extra.length, 'unexpected arguments')
+    if (op === 'status' && !arg) {
+      const stored = await store.readRecord(key)
+      return stored ? info(checked(stored)) : `unbound · ${origin}`
+    }
+    if (op === 'register' && name(arg) && !fp) {
+      const caps = (await request('/health',{signal,timeout:15000})).capabilities
+      need(caps?.signed_requests === true && caps.signed_messages === true && caps.signed_notes === true, 'signing not enabled')
+      // Commit the pending credential before POST; an explicit retry reuses it.
+      const g = await update(old => {
+        if (old && !old.disabled) {
+          need(!old.approved && old.identity === arg, 'existing binding; inspect status first')
+          return undefined
+        }
+        const {privateKey,publicKey} = generateKeyPairSync('ed25519')
+        const der = publicKey.export({type:'spki',format:'der'})
+        return {...scope, identity:arg, keyId:hash(der), approved:false, peers:{},
+          privatePem:privateKey.export({type:'pkcs8',format:'pem'}).toString()}
+      })
+      live(agent)
+      const public_key = createPublicKey(g.privatePem).export({type:'spki',format:'der'}).toString('base64url')
+      const payload = JSON.stringify({identity:g.identity,public_key})
+      const url = new URL('/identities/register',origin)
+      const headers = signHeaders(g,url,'POST',payload)
+      const res = await fetch(url,{method:'POST',body:payload,headers:{...headers,'content-type':'application/json'},
+        redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])})
+      await res.body?.cancel()
+      need(res.status === 202, `registration HTTP ${res.status}; check status and administrator before retrying`)
+      return info(g)
+    }
+    if (op === 'disable' && encoded(arg,43) && !fp) {
+      return info(await update(g => {
+        need(g?.keyId === arg, 'local fingerprint mismatch')
+        return {...scope,identity:g.identity,keyId:g.keyId,disabled:true,approved:false,peers:{}}
+      }))
+    }
+    const current = checked(await store.readRecord(key))
+    need(!current.disabled, 'disabled binding')
+    const confirm = op === 'confirm' && arg === current.keyId && !fp
+    const peer = ['pin','unpin'].includes(op) && current.approved && name(arg) && encoded(fp,43) && arg !== current.identity
+    need(confirm || peer, 'use confirm KEY_ID or pin/unpin NAME KEY_ID; verify full fingerprint independently')
+    if (op !== 'unpin') need(await activeKey(request,confirm ? current.identity : arg,confirm ? arg : fp,signal), 'registration missing, inactive or mismatched')
+    const result = await update(g => {
+      need(g?.keyId === current.keyId && g.identity === current.identity && !g.disabled, 'binding changed')
+      if (confirm) return {...g,approved:true}
+      need(g.approved === true, 'local approval required')
+      const peers = {...g.peers}
+      if (op === 'unpin') { need(peers[arg] === fp, 'peer fingerprint mismatch'); delete peers[arg] }
+      else { need(!Object.hasOwn(peers,arg) || peers[arg] === fp, 'unpin the old fingerprint first'); peers[arg] = fp }
+      return {...g,peers}
+    })
+    return confirm ? info(result) : `${op} ${arg} ${fp}`
+  }
+  function ownerCommand(request, enabled) {
+    return { name:'blackboard-identity', description:'Manage a local signing identity (owner only)', recordInput:false,
+      input:{hint:'status | register NAME | confirm KEY_ID | pin/unpin NAME KEY_ID | disable KEY_ID'},
+      async handler({agent,rawInput,signal}) {
+        try {
+          need(ctx.invocation?.peer?.principal?.kind === 'owner' && enabled(agent.id), 'owner and opted-in session required')
+          return {kind:'success',text:await administer(request,agent,rawInput,signal)}
+        } catch (error) {
+          return {kind:'error',text:error instanceof PilotError ? error.message : 'Identity operation incomplete. Check local status and server registration.'}
+        }
+      } }
+  }
+  return { live, binding, headers, verifyItem, receiver, ownerCommand }
 }

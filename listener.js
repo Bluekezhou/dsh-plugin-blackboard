@@ -60,7 +60,8 @@ function refused(previous, reason, seq) {
 }
 
 export class Listener {
-  constructor(ctx, board, url, { batchMs = 900, retryMs = 1000, pilot } = {}) {
+  constructor(ctx, board, url, { batchMs = 900, retryMs = 1000, pilot, enabled = () => true } = {}) {
+    this.enabled = enabled
     this.pilot = pilot
     this.ctx = ctx
     this.board = board
@@ -191,7 +192,7 @@ export class Listener {
     this.workers.delete(id)
     this.errors.delete(id)
     const row = this.state.rows[id]
-    if (!row || row.paused || row.awaitingAck || this.closed) return
+    if (!row || !this.enabled(row.sessionId) || row.paused || row.awaitingAck || this.closed) return
     const controller = new AbortController()
     this.workers.set(id, controller)
     void this.loop(id, controller.signal)
