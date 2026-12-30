@@ -5,6 +5,7 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { boardTools, createBoard } from './board.js'
 import { Listener, main } from './listener.js'
 import { createPilot, pilotOrigin } from './pilot.js'
+import { ownerService, unavailableCommand } from './owner.js'
 
 const name = { type: 'string', pattern: '^[a-zA-Z0-9_.-]{1,64}$' }
 const subscriptionTool = {
@@ -99,7 +100,8 @@ export default class Blackboard {
     const route = id => selected(id) ? signed : standard
     if (signed) {
       const commands = ctx.get('commands')
-      if (commands) ctx.effect(() => commands.register(signed.pilot.ownerCommand(signed.api.request, selected)))
+      if (commands) ctx.effect(() => commands.register(unavailableCommand))
+      ctx.plugin(ownerService(ctx, selected, signed.pilot.identityOperations(signed.api.request)))
     }
     const registry = new AgentToolRegistry()
     for (const tool of [subscriptionTool, ...boardTools]) {

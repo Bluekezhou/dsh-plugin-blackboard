@@ -4,9 +4,9 @@
   "type": "module",
   "engines": { "dsh": "0.4.0-rc.1" },
   "exports": { ".": "./index.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["index.js", "listener.js", "board.js", "pilot.js", "response.js", "PILOT.md", "CHANGELOG.md", "locale", "icon.svg", "cordis.patch.yml"],
+  "files": ["index.js", "listener.js", "board.js", "pilot.js", "owner.js", "response.js", "PILOT.md", "CHANGELOG.md", "locale", "icon.svg", "cordis.patch.yml"],
   "scripts": { "test": "node --test" },
-  "peerDependencies": { "@deepseek-ai/dsh-tools": "0.4.0-rc.1", "@deepseek-ai/dsh-credentials": "0.4.0-rc.1" },
+  "peerDependencies": { "@deepseek-ai/dsh-tools": "0.4.0-rc.1", "@deepseek-ai/dsh-credentials": "0.4.0-rc.1", "@deepseek-ai/dsh-typert-protocol": "0.4.0-rc.1" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" }
   }

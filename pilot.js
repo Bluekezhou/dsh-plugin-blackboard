@@ -157,7 +157,7 @@ export function createPilot(ctx, origin) {
       Object.hasOwn(latest.peers, m.from) && latest.peers[m.from] === id, 'peer or session binding changed')
     return { seq: m.seq, keyId: id, digest: hash(data) }
   }
-  // Owner command only: no enrollment/approval operation in the model tool registry.
+  // Host domain logic only. The owner-only Gateway is the sole external entry.
   async function administer(request, agent, input, signal) {
     live(agent)
     const [op, arg, fp, ...extra] = input.trim().split(/\s+/)
@@ -227,18 +227,16 @@ export function createPilot(ctx, origin) {
     })
     return confirm ? info(result) : `${op} ${arg} ${fp}`
   }
-  function ownerCommand(request, enabled) {
-    return { name:'blackboard-identity', description:'Manage a local signing identity (owner only)', recordInput:false,
-      input:{hint:'status | register NAME | confirm KEY_ID | pin/unpin NAME KEY_ID | disable KEY_ID'},
-      async handler({agent,rawInput,signal}) {
-        try {
-          need(ctx.invocation?.peer?.principal?.kind === 'owner' && enabled(agent.id), 'owner and opted-in session required')
-          return {kind:'success',text:await administer(request,agent,rawInput,signal)}
-        } catch (error) {
-          if (error.code === 'WRITE_OUTCOME_UNKNOWN' && error.retryable === false) return {kind:'error',text:uncertainWrite().message}
-          return {kind:'error',text:error instanceof PilotError ? error.message : 'Identity operation incomplete. Check local status and server registration.'}
-        }
-      } }
+  function identityOperations(request) {
+    return async (agent, operation, signal) => {
+      try {
+        signal.throwIfAborted()
+        return {kind:'success',text:await administer(request,agent,operation,signal)}
+      } catch (error) {
+        if (error.code === 'WRITE_OUTCOME_UNKNOWN' && error.retryable === false) return {kind:'error',text:uncertainWrite().message}
+        return {kind:'error',text:error instanceof PilotError ? error.message : 'Identity operation incomplete. Check local status and server registration.'}
+      }
+    }
   }
-  return { live, binding, headers, verifyItem, receiver, ownerCommand }
+  return { live, binding, headers, verifyItem, receiver, identityOperations }
 }

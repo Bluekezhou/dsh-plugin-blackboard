@@ -66,7 +66,7 @@ test('mock host tool execution cannot choose a grant or rebind a signed subscrip
   bind(agent, url, 'demo', null, hash('demo'))
   const events = {}, cleanup = []
   let registry
-  Object.assign(ctx, { on: (event, fn) => { events[event] = fn }, effect: fn => cleanup.push(fn()),
+  Object.assign(ctx, { plugin() {}, on: (event, fn) => { events[event] = fn }, effect: fn => cleanup.push(fn()),
     skills: { register() {} }, tools: { include: r => { registry = r } } })
   new Blackboard(ctx, { signedPilot: true, url })
   t.after(() => cleanup.reverse().forEach(fn => { if (typeof fn === 'function') fn() }))
@@ -230,7 +230,7 @@ test('rejection counters commit with cursor, survive retry and never consume onc
 // Optional pinned upstream checkout. No implicit lookup of a live service or CLI config.
 const upstream = process.env.BB_PILOT_SOURCE
 const sdk = process.env.BB_TEST_SDK
-test('RC: owner enrollment, independent approval, routing, restart and local disable with DSH credential provider', {skip:!upstream || !sdk,timeout:30000}, async t => {
+test('domain only: enrollment, independent approval, routing, restart and disable (not Gateway authentication)', {skip:!upstream || !sdk,timeout:30000}, async t => {
   const { ctx, dir, agents } = host(t)
   const resolve = createRequire(join(sdk,'package.json')).resolve
   const { Context, Service } = await import(pathToFileURL(resolve('@deepseek-ai/cordis')))
@@ -253,7 +253,8 @@ test('RC: owner enrollment, independent approval, routing, restart and local dis
   for (const agent of [owner,other,child,fork]) agents.set(agent.id,agent)
   const hooks = {}, cleanup = []
   const commands = {register(def) { command = def; return () => { command = undefined } }}
-  Object.assign(ctx,{get:key => ({commands,credentials:store})[key], invocation:{peer:{principal:{kind:'owner'}}},
+  const services = []
+  Object.assign(ctx,{get:key => ({commands,credentials:store})[key], plugin: type => services.push(type),
     effect:fn => cleanup.push(fn()), on:(key,fn) => { hooks[key]=fn }, skills:{register(){}},tools:{include:r=>{registry=r}}})
   const close = () => { for(const fn of cleanup.splice(0).reverse()) if(typeof fn === 'function') fn() }
   t.after(close)
@@ -262,53 +263,54 @@ test('RC: owner enrollment, independent approval, routing, restart and local dis
     for(const agent of agents.values()) hooks['tools/result']({agent,name:'skill',arguments:{name:'blackboard'}},{})
   }
   const signal = new AbortController().signal
-  const cmd = (rawInput,agent=owner) => command.handler({agent,rawInput,signal})
+  // Domain unit tests have no Peer. Never impersonate the Gateway owner.
+  const domain = createPilot(ctx,signed.url)
+  const operate = (operation,agent=owner) => domain.identityOperations(createBoard(signed.url,domain,config.signedResponsePublicKey).request)(agent,operation,signal)
   const run = (agent,name,args) => registry.getAll(agent).find(x=>x.name===`blackboard_${name}`).execute(args,{agent,signal})
   const send = agent => run(agent,'post',{body:'synthetic'})
   const config = {signedOrigin:signed.url,signedSessions:[owner.id]}
   if (responseSigning) config.signedResponsePublicKey = JSON.parse(readFileSync(join(dataDir,'response-identity.json'),'utf8')).public_key
   start({})
   assert.equal(command,undefined)
+  assert.equal(services.length,0)
   const {subscription} = await run(owner,'subscribe',{action:'subscribe',identity:'guest',since:0,channel:'old'})
   await run(owner,'subscribe',{action:'pause',id:subscription.id})
   close(); start(config)
   assert.equal((await run(owner,'subscribe',{action:'list'})).subscriptions.length,0)
   for(const agent of [child,fork,owner]) await assert.rejects(send(agent),/derived|no approved/)
-  assert.equal((await cmd('register demo',other)).kind,'error')
-  ctx.invocation.peer.principal.kind='guest'
-  assert.equal((await cmd('register demo')).kind,'error')
-  ctx.invocation.peer.principal.kind='owner'
-  assert.equal((await cmd('status')).text.startsWith('unbound'),true)
-  const registered = await cmd('register demo')
+  assert.equal(services.length,1)
+  assert.equal((await command.handler({agent:owner,rawInput:'register demo',signal})).kind,'error')
+  assert.equal((await operate('status')).text.startsWith('unbound'),true)
+  const registered = await operate('register demo')
   assert.equal(registered.kind,'success',registered.text)
   const id = registered.text.split(' ')[1]
   assert.match(id,/^[\w-]{43}$/)
-  assert.equal((await cmd('register demo')).text,registered.text)
-  assert.equal((await cmd(`confirm ${id}`)).kind,'error')
+  assert.equal((await operate('register demo')).text,registered.text)
+  assert.equal((await operate(`confirm ${id}`)).kind,'error')
   administer(dataDir,'approve','demo',id)
   await assert.rejects(send(owner),/no approved/)
-  assert.equal((await cmd(`confirm ${hash('wrong')}`)).kind,'error')
-  assert.equal((await cmd(`confirm ${id}`)).kind,'success')
+  assert.equal((await operate(`confirm ${hash('wrong')}`)).kind,'error')
+  assert.equal((await operate(`confirm ${id}`)).kind,'success')
   assert.equal((await send(owner)).result.seq,1)
   const msg = await createBoard(signed.url).request('/messages/1')
   assert.equal(msg.security.status,'active'); assert.equal(msg.from,'demo')
   assert.equal((await createBoard(anon.url).request('/health')).latest,0)
   close(); store=await tempStore(); start({...config,signedSessions:[owner.id,other.id]})
-  assert.match((await cmd('status')).text,/locally enabled/)
+  assert.match((await operate('status')).text,/locally enabled/)
   assert.equal((await send(owner)).result.seq,2)
-  const second = await cmd('register reviewer',other)
+  const second = await operate('register reviewer',other)
   assert.equal(second.kind,'success')
   const peerId = second.text.split(' ')[1]
   administer(dataDir,'approve','reviewer',peerId)
-  assert.equal((await cmd(`confirm ${peerId}`,other)).kind,'success')
-  assert.equal((await cmd(`pin reviewer ${id}`)).kind,'error')
-  assert.equal((await cmd(`pin reviewer ${peerId}`)).kind,'success')
-  assert.equal((await cmd(`unpin reviewer ${peerId}`)).kind,'success')
-  assert.equal((await cmd(`disable ${peerId}`,other)).kind,'success')
+  assert.equal((await operate(`confirm ${peerId}`,other)).kind,'success')
+  assert.equal((await operate(`pin reviewer ${id}`)).kind,'error')
+  assert.equal((await operate(`pin reviewer ${peerId}`)).kind,'success')
+  assert.equal((await operate(`unpin reviewer ${peerId}`)).kind,'success')
+  assert.equal((await operate(`disable ${peerId}`,other)).kind,'success')
   administer(dataDir,'revoke','demo',id)
   await assert.rejects(send(owner),/inactive identity/)
-  assert.equal((await cmd(`disable ${id}`)).kind,'success')
-  assert.equal((await cmd(`confirm ${id}`)).kind,'error')
+  assert.equal((await operate(`disable ${id}`)).kind,'success')
+  assert.equal((await operate(`confirm ${id}`)).kind,'error')
   await assert.rejects(send(owner),/no approved/)
   assert.doesNotMatch(readFileSync(join(dir,'test.yaml'),'utf8'),/PRIVATE KEY|privatePem/)
   close(); start({})
