@@ -4,9 +4,11 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import Blackboard, { activateOnDemand, boardUrl } from './index.js'
 import manifest from './package.json' with { type: 'json' }
 
-test('host-only bundle has no client entry or gateway dependency', () => {
-  assert.equal(manifest.dsh.client, undefined)
-  assert.equal(manifest.exports['./client'], undefined)
+test('single package exports the composer entry without requiring a gateway for anonymous tools', () => {
+  assert.equal(manifest.dsh.client.platform, 'web')
+  assert.equal(manifest.exports['./client'], './client.js')
+  assert.ok(manifest.files.includes('client.js'))
+  assert.ok(!manifest.files.includes('acceptance'))
   assert.equal(Blackboard.inject.includes('typertGateway'), false)
 })
 

@@ -215,12 +215,18 @@ export function createPilot(ctx, origin) {
       const payload = mutate(record === undefined ? undefined : checked(record))
       return payload ? {kind:'grant', payload} : undefined
     }))
-    const info = g => `${g.identity} ${g.keyId} · ${g.disabled ? 'disabled' : g.approved ? 'locally enabled' : 'pending'} · ${origin}`
+    const info = g => {
+      const serverKeyId = serverFingerprint(request,origin)
+      const state = !g ? 'unconfigured' : g.disabled ? 'disabled' : g.approved ? 'local-active' : 'local-pending'
+      const text = g ? `${g.identity} ${g.keyId} · ${g.disabled ? 'disabled' : g.approved ? 'locally enabled' : 'pending'} · ${origin}` : `unbound · ${origin}`
+      return {localText:text, state, origin, ...(g ? {identity:g.identity,keyId:g.keyId} : {}),
+        ...(serverKeyId ? {serverKeyId} : {}),localApproved:!!g?.approved && !g.disabled}
+    }
     need(!extra.length, 'unexpected arguments')
     if (op === 'status' && !arg) {
       const stored = await store.readRecord(key)
       guard()
-      return stored ? info(checked(stored)) : `unbound · ${origin}`
+      return info(stored ? checked(stored) : null)
     }
     if (op === 'cancel') {
       if (waits.get(key)?.id === arg) waits.delete(key)
@@ -385,6 +391,10 @@ export function createPilot(ctx, origin) {
         const result=await administer(request,agent,operation,signal,guard,listener)
         if (op==='continue' && !result.waitId) waits.delete(key)
         if (typeof result==='string') return {kind:'success',text:result}
+        if (result.localText) {
+          const {localText, ...report}=result
+          return {kind:'success',text:localText,report}
+        }
         return {kind:'success',text:JSON.stringify(result),report:result}
       } catch (error) {
         if (op==='continue' && waits.get(key)?.id===operation.split(' ')[1]) waits.delete(key)

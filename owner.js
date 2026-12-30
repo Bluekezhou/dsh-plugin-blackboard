@@ -32,10 +32,10 @@ export function ownerService(host, enabled, perform) {
         call.request?.namespace === endpoint && call.request.method === 'manage' &&
         !!signal && signal === call.signal && !signal.aborted && !call.peer.signal?.aborted
       if (!authorized()) {
-        return {kind:'error',text:'Authenticated owner RPC required.'}
+        return {kind:'error',code:'OWNER_REQUIRED',text:'Authenticated owner RPC required.'}
       }
       const agent = eligibleAgent(host,enabled,sessionId,operation)
-      if (!agent) return {kind:'error',text:'Invalid operation or ineligible main session.'}
+      if (!agent) return {kind:'error',code:'INELIGIBLE',text:'Invalid operation or ineligible main session.'}
       return perform(agent, operation, call.peer.signal ? AbortSignal.any([signal,call.peer.signal]) : signal,
         () => authorized() && eligibleAgent(host,enabled,sessionId,operation) === agent)
     }
@@ -45,6 +45,6 @@ export function ownerService(host, enabled, perform) {
 // 0.4.0-rc.1 CommandInvocation does not carry an authenticated peer.
 export const unavailableCommand = {
   name:'blackboard-identity', recordInput:false,
-  description:'Use the isolated owner control; slash commands lack authenticated caller context.',
-  handler: () => ({kind:'error',text:'Owner identity unavailable to slash commands. Use the isolated owner control.'}),
+  description:'请在主会话输入框上方展开「黑板身份」。',
+  handler: () => ({kind:'error',text:'斜杠命令不能验证所有者身份，请使用主会话输入框上方的「黑板身份」。'}),
 }

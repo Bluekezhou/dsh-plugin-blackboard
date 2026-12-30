@@ -1,4 +1,0 @@
-- insert:
-    - id: blackboard-owner-check
-      name: dsh-plugin-blackboard-owner-check
-      config: {}

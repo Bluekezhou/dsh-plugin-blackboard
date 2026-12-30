@@ -14,23 +14,23 @@ signedSessions: [<真实主会话 ID>]
 
 重新加载后仅这些会话切换。签名路由校验失败时阻止已选会话，不回退匿名；未选中的普通主会话保留原服务和订阅。原状态按地址、验签模式和公钥指纹隔离，不自动迁移待投递项或游标，签名会话须重新订阅。混合模式下未选中的子会话及可识别的派生会话禁止匿名写入或开启订阅。仅验响应使用 `url` + `responsePublicKey`；全局双签再加 `signedPilot:true`，不与逐会话配置混用。切换默认路由验签会改变该路由的状态命名空间，请先人工核对订阅。绝不按 CLI 版本号自动开启。
 
-### 0.4.0-rc.1 所有者入口（仅试验分支）
+### DSH 0.4.0-rc.1 所有者入口（单包）
 
 `commands.execute` 传给斜杠处理器的对象没有 Peer；插件注册时的上下文也不是 Gateway 本次派生的上下文。因此 `/blackboard-identity` 始终拒绝，不要把命令来源、回环地址、缺失的 principal 或会话 ID 当作所有者证明。专用 Remote `blackboardIdentity/manage` 只在启用身份签名时注册；它读取本次 `this.ctx.invocation.peer.principal.kind` 并明确要求 `owner`，之后才检查操作、目标会话和本地绑定。没有模型工具、服务端审批或任意 RPC 代理。
 
-验收组件只传当前插槽的 `sessionId` 和下列 `operation` 字符串。宿主只能验证目标是已选择、活动、未归档且不是派生的主会话，不能证明它是浏览器前台标签；隔离环境需硬限定目标时使用 `signedSessions`，全局试点会允许所有合格主会话。只填公开指纹，禁止输入私钥。
+会话组件只传当前插槽的 `sessionId` 和下列 `operation` 字符串。宿主只能验证目标是已选择、活动、未归档且不是派生的主会话，不能证明它是浏览器前台标签；隔离环境需硬限定目标时使用 `signedSessions`，全局试点会允许所有合格主会话。只填公开指纹，禁止输入私钥。
 
 ### 一键接入（协议 2dc4938，独立试验分支）
 
 复测：在无外网隔离环境中给 `node --test` 设置 `BB_ONBOARD_SOURCE`、`BB_PILOT_SOURCE` 均指向通用仓库 `2dc4938` 的独立副本，`BB_CLI_SKILL` 指向该副本的 `skill/SKILL.md`，另设 `BB_RESPONSE_TEST=1` 和 `BB_TEST_SDK` 指向本机 DSH SDK 根。专项使用临时 SQLite、真实签名响应及本地凭据提供器、模拟会话和域授权回调；不构造 owner principal，不能替代真实浏览器验收。
 
-在独立验收组件里选择 `onboard`、输入本会话唯一身份名并确认。需要已核准的服务端公钥及 `signed_requests`、`signed_responses`、`signed_messages`、`signed_notes`、`registration_status`。缺少能力则停止，不切换匿名或自行安装 CLI。`pending` 时显示完整公开指纹和审批地址，管理员须通过独立可信渠道核对；插件不提供审批。仅首次新建的密钥可自动提交一次，提交前持久化意图。同名其他会话不共享身份。
+在主会话输入框上方展开「黑板身份」，选择「一键注册」(`onboard`)、输入本会话唯一身份名并确认。需要已核准的服务端公钥及 `signed_requests`、`signed_responses`、`signed_messages`、`signed_notes`、`registration_status`。缺少能力则停止，不切换匿名或自行安装 CLI。`pending` 时显示完整公开指纹和审批地址，管理员须通过独立可信渠道核对；插件不提供审批。仅首次新建的密钥可自动提交一次，同名其他会话不共享身份。复制不可用时手动选择完整指纹。审批链接严格比对已验签地址和本地固定公钥，打开前先停止等待，回到原会话后请先诊断再续接。
 
 页面每约 3.1 秒用原会话发短 `continue` RPC，每次须重新通过所有者校验。等待预算 120 秒，另计在途请求时间。取消、切换会话、页面隐藏或关闭组件停止轮询；取消不撤回服务端申请，不撤销已经完成的操作。宿主不在后台自动确认；审批后须在有效授权内核对原会话、密钥、服务端固定指纹、原文签名和登记公钥。首次发现已批准而本地未确认时返回 `confirmation-pending`，仅在下一次已认证的所有者请求中完成确认。等待标识在内存中限时绑定原 Agent、会话对象及请求路由，不是授权令牌；不依赖跨请求稳定的连接 ID，宿主无法证明某个浏览器标签在前台。重启后不恢复授权：原所有者在原会话通过 `status` 查看原指纹，选择 `resume` 输入该完整指纹并明确确认。`resume` 不创建或重报。无原始服务端指纹的旧记录须手动 `confirm`。服务端 `absent` 无法区分拒绝、清理与未申请；已有密钥遇 absent、未知回执、冲突、撤销都停止，先人工对账，不自动换钥或重报。
 
 `doctor` 只读：验证健康响应、用原密钥签名查询自身登记状态并按需核对当前公钥。不会发送业务消息、写笔记、修改授权、创建订阅或 ACK。`serverResponseVerified` 仅指本次响应；`authorProbeVerified` 指已验签的登记查询，不是业务写入或对端验收；`localApproved` 与服务端 `state` 分开看。`subscriptions` 是本会话实际状态快照，`lastDelivery:wake` 仅表示请求唤醒，不能证明用户已读或已完成；没有 ACK 证据时不推定完成。没有固定公钥时只能使用原 `status` 查看本地信息。
 
-升级：保留既有 profile、origin、固定公钥和订阅文件，宿主与独立验收组件用同一提交；普通模式和单 Skill 入口不变。回退前停止等待、核对已发申请与服务端审批并保留凭据记录，切回旧代码后不要对未知申请重复 register。旧代码不认识自动申请意图和固定指纹字段，不要在旧版改绑或切换信任源。
+升级：保留既有 profile、origin、固定公钥和订阅文件。停用并移除旧的 `dsh-plugin-blackboard-owner-check`（如已装），仅加载新的 `dsh-plugin-blackboard` 并刷新页面；普通模式和单 Skill 入口不变。回退前停止等待、核对已发申请与服务端审批并保留凭据记录，切回旧代码后不要对未知申请重复 register。旧代码不认识自动申请意图和固定指纹字段，不要在旧版改绑或切换信任源。
 
 ### 手动流程
 
@@ -56,9 +56,9 @@ signedSessions: [<真实主会话 ID>]
 
 ## 复测
 
-仅在获准的独立测试 Profile 复核：从同一个 Git 提交导出宿主包和 `acceptance/dsh-plugin-blackboard-owner-check`。宿主要求同版本 `@deepseek-ai/dsh-typert-protocol`，且包含 `owner.js`。后者是单独的、未包含在主包 files 中的临时 Client 包。源码审查后在**测试实例**的插件管理器“添加插件”里选择这个子目录，启用并刷新原测试网页；不替换正式实例，不修改主插件的 client 声明。验收后停用并移除测试组件。
+仅在获准的独立测试 Profile 复核：从单个打包制品加载主插件，检查 `clientModules.graph()` 仅含一项 `dsh-plugin-blackboard`，未加载先前的独立验收包。宿主要求同版本 `@deepseek-ai/dsh-typert-protocol`，并包含 `owner.js` 与 `client.js`。不要使用真实凭据或复用正式实例。
 
-在已登录所有者的目标主会话，展开输入框上方「黑板身份验收」，核对会话 ID，先选择 `status` 并点击「执行」。未登记时应显示 `unbound`；变更操作额外确认。客户端通过 `ctx.connection.rpc.call('/api','blackboardIdentity/manage',{args:{sessionId,operation}},signal)` 调用固定 SRC 方法，检查外层 `ok` 和内层 `kind`。不在 window 暴露 RPC。非所有者、无调用上下文、未选择或派生会话均须拒绝，且不创建记录。自动测试分别验证真实 SDK 路由及无身份拒绝、独立业务逻辑，不构造 owner；已认证网页端到端成功路径需另行验收。
+在已登录所有者的目标主会话，展开「黑板身份」，核对会话 ID 和本地状态。注册后分别测试打开审批页、收起、切换会话、断线、超时与手动停止；原会话诊断同一指纹、审批后续接。服务地址或公钥不符时不得展示审批链接；无所有者权限或派生会话均须拒绝。客户端只调用 `blackboardIdentity/manage`，不可将外层 RPC 成功当作授权成功。自动测试不构造 owner；已认证网页端到端成功路径需另行验收。
 
 在已有匹配 DSH SDK 的隔离测试环境下运行 `BB_RESPONSE_TEST=1 BB_TEST_SDK=/path/to/dsh BB_PILOT_SOURCE=/path/to/agent-blackboard node --test`。非回环字面地址回归在 Linux 独立网络命名空间内执行：
 
