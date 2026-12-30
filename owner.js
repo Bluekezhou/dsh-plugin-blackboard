@@ -3,7 +3,7 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 // SRC uses the literal method parameter names as wire fields. Do not take an
 // agent lookup parameter: reject before resolving or waking any session.
 const endpoint = 'blackboardIdentity'
-const operationPattern = /^(?:status|register [A-Za-z0-9][A-Za-z0-9_.-]{0,63}|(?:confirm|disable) [\w-]{43}|(?:pin|unpin) [A-Za-z0-9][A-Za-z0-9_.-]{0,63} [\w-]{43})$/
+const operationPattern = /^(?:status|doctor|(?:onboard|register) [A-Za-z0-9][A-Za-z0-9_.-]{0,63}|(?:resume|continue|cancel|confirm|disable) [\w-]{43}|(?:pin|unpin) [A-Za-z0-9][A-Za-z0-9_.-]{0,63} [\w-]{43})$/
 
 // Eligibility is not authorization. Only the Remote below may dispatch operations.
 export function eligibleAgent(host, enabled, sessionId, operation) {
@@ -28,14 +28,16 @@ export function ownerService(host, enabled, perform) {
     }
     async manage(sessionId, operation, signal) {
       const call = this.ctx.invocation
-      if (call?.peer?.principal?.kind !== 'owner' || call.service !== endpoint ||
-          call.request?.namespace !== endpoint || call.request.method !== 'manage' ||
-          !signal || signal !== call.signal || signal.aborted || call.peer.signal?.aborted) {
+      const authorized = () => call?.peer?.principal?.kind === 'owner' && call.service === endpoint &&
+        call.request?.namespace === endpoint && call.request.method === 'manage' &&
+        !!signal && signal === call.signal && !signal.aborted && !call.peer.signal?.aborted
+      if (!authorized()) {
         return {kind:'error',text:'Authenticated owner RPC required.'}
       }
       const agent = eligibleAgent(host,enabled,sessionId,operation)
       if (!agent) return {kind:'error',text:'Invalid operation or ineligible main session.'}
-      return perform(agent, operation, call.peer.signal ? AbortSignal.any([signal,call.peer.signal]) : signal)
+      return perform(agent, operation, call.peer.signal ? AbortSignal.any([signal,call.peer.signal]) : signal,
+        () => authorized() && eligibleAgent(host,enabled,sessionId,operation) === agent)
     }
   }
 }

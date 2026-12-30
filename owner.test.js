@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { eligibleAgent, ownerService, unavailableCommand } from './owner.js'
 
 test('the ordinary slash command cannot perform any identity operation', async () => {
-  for (const rawInput of ['status','register demo','confirm','pin','unpin','disable']) {
+  for (const rawInput of ['status','doctor','onboard demo','resume','continue','cancel','register demo','confirm','pin','unpin','disable']) {
     assert.equal((await unavailableCommand.handler({rawInput})).kind,'error')
   }
 })
@@ -17,7 +17,7 @@ test('only explicit operations on active non-derived selected main sessions are 
   const host = {agents:new Map([['current',current]]),workspaceRegistry:{archivedSessionIds:[]}}
   const lookup = (op,id='current') => eligibleAgent(host, i=>i==='current', id, op)
   const fp = 'A'.repeat(43)
-  for (const op of ['status','register demo',`confirm ${fp}`,`disable ${fp}`,`pin bob ${fp}`,`unpin bob ${fp}`]) assert.equal(lookup(op),current)
+  for (const op of ['status','doctor','onboard demo',`resume ${fp}`,`continue ${fp}`,`cancel ${fp}`,'register demo',`confirm ${fp}`,`disable ${fp}`,`pin bob ${fp}`,`unpin bob ${fp}`]) assert.equal(lookup(op),current)
   for (const op of ['approve demo','register demo extra','status\nregister demo','pin bob short','status ',null,{}]) assert.equal(lookup(op),undefined)
   assert.equal(eligibleAgent(host,()=>false,'current','status'),undefined)
   assert.equal(lookup('status','other'),undefined)
@@ -54,6 +54,7 @@ test('real SDK discovers only the fixed RPC and refuses calls outside a Remote i
     assert.deepEqual(remoteMethods(service).map(m=>m.method),['manage'])
     const result=await service.manage('current','status',AbortSignal.timeout(1000))
     assert.equal(result.kind,'error'); assert.match(result.text,/owner RPC/)
+    assert.equal((await service.manage('current','onboard demo',AbortSignal.timeout(1000))).kind,'error')
     await scope.dispose()
     assert.throws(resolve)
   } finally { await ctx.fiber.dispose() }

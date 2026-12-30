@@ -131,7 +131,9 @@ export default class Blackboard {
     if (signed) {
       const commands = ctx.get('commands')
       if (commands) ctx.effect(() => commands.register(unavailableCommand))
-      ctx.plugin(ownerService(ctx, selected, signed.pilot.identityOperations(signed.api.request)))
+      const lifetime = new AbortController()
+      ctx.effect(() => () => lifetime.abort())
+      ctx.plugin(ownerService(ctx, selected, signed.pilot.identityOperations(signed.api.request, signed.listener, lifetime.signal)))
     }
     const registry = new AgentToolRegistry()
     for (const tool of [subscriptionTool, ...boardTools]) {

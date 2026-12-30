@@ -128,7 +128,10 @@ function page(data, field, start, count) {
 
 const pinnedTransports = new WeakMap()
 export function isPinnedTransport(request, origin) {
-  return pinnedTransports.get(request) === origin
+  return pinnedTransports.get(request)?.origin === origin
+}
+export function serverFingerprint(request, origin) {
+  if (isPinnedTransport(request, origin)) return pinnedTransports.get(request).keyId
 }
 
 export function createBoard(url, pilot, responsePublicKey) {
@@ -154,8 +157,9 @@ export function createBoard(url, pilot, responsePublicKey) {
     const deadline = AbortSignal.timeout(timeout)
     const payload = body === undefined ? undefined : JSON.stringify(body)
     const headers = body === undefined ? {} : { 'content-type': 'application/json' }
+    const probe = path === '/identities/registration-status'
     if (registration) {
-      check(pilot && method === 'POST' && path === '/identities/register' && !target.search, 'Invalid registration route')
+      check(pilot && method === 'POST' && (path === '/identities/register' || (probe && verifier)) && !target.search, 'Invalid registration route')
       Object.assign(headers, registration)
     } else if (pilot && method !== 'GET') {
       Object.assign(headers, await pilot.headers(request, agent, target, method, payload, signal, restore))
@@ -165,7 +169,8 @@ export function createBoard(url, pilot, responsePublicKey) {
       if (!pilot && method !== 'GET') await request('/health', { signal, timeout: 15000 })
       const {status, value} = await verifier.send(target, method, headers, payload, signal ? AbortSignal.any([deadline, signal]) : deadline)
       if (status < 200 || status >= 300) throw httpError(status, value?.code, path)
-      if (registration && status !== 202) throw uncertainWrite()
+      if (probe) check(status === 200, 'Invalid registration status response')
+      else if (registration && status !== 202) throw uncertainWrite()
       return value
     }
     const transportSignal = signal ? AbortSignal.any([deadline, signal]) : deadline
@@ -330,6 +335,6 @@ export function createBoard(url, pilot, responsePublicKey) {
     delete result.value
     return record(result)
   }
-  if (verifier && pilot) pinnedTransports.set(request,base.origin)
+  if (verifier && pilot) pinnedTransports.set(request,{origin:base.origin,keyId:verifier.keyId})
   return { request, run, responseKeyId: verifier?.keyId }
 }

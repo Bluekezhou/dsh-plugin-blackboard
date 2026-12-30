@@ -96,7 +96,8 @@ export function responseVerifier(base, pin) {
         req.end(bytes)
       })
     } catch (error) {
-      if (method !== 'GET' && (dispatched || received)) throw uncertainWrite()
+      const probe = method === 'POST' && target.pathname === '/identities/registration-status'
+      if (!probe && method !== 'GET' && (dispatched || received)) throw uncertainWrite()
       signal?.throwIfAborted()
       if (error.code === 'RESPONSE_UNVERIFIED' || (!received && ['ECONNREFUSED','ECONNRESET','ETIMEDOUT'].includes(error.code))) throw error
       requireValid(false)
