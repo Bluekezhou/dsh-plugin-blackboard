@@ -1,6 +1,8 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { main } from './listener.js'
+import { pilotOrigin, uncertainWrite } from './response.js'
+export { pilotOrigin }
 
 const hash = data => createHash('sha256').update(data).digest('base64url')
 const name = s => typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(s)
@@ -17,11 +19,6 @@ export function bindingKey(profile, origin, sessionId) {
   need([profile, origin, sessionId].every(s => typeof s === 'string' && s.length), 'missing binding scope')
   const id = createHash('sha256').update(JSON.stringify([profile, origin, sessionId])).digest('hex')
   return credentialKey('dsh-plugin-blackboard', `pilot-${id}`)
-}
-
-export function pilotOrigin(url) {
-  need(typeof url === 'string' && /^http:\/\/(localhost|127\.0\.0\.1)(?::[1-9]\d{0,4})?\/?$/.test(url), 'explicit loopback origin required')
-  return new URL(url.replace('://localhost:', '://127.0.0.1:')).origin
 }
 
 function names(to) {
@@ -204,7 +201,7 @@ export function createPilot(ctx, origin) {
       const url = new URL('/identities/register',origin)
       const headers = signHeaders(g,url,'POST',payload)
       const receipt = await request(url.pathname,{method:'POST',body:JSON.parse(payload),registration:headers,signal,timeout:15000})
-      need(receipt?.status === 'pending' && receipt.identity === g.identity && receipt.key_id === g.keyId, 'unexpected registration receipt')
+      if (receipt?.status !== 'pending' || receipt.identity !== g.identity || receipt.key_id !== g.keyId) throw uncertainWrite()
       return info(g)
     }
     if (op === 'disable' && encoded(arg,43) && !fp) {
@@ -238,6 +235,7 @@ export function createPilot(ctx, origin) {
           need(ctx.invocation?.peer?.principal?.kind === 'owner' && enabled(agent.id), 'owner and opted-in session required')
           return {kind:'success',text:await administer(request,agent,rawInput,signal)}
         } catch (error) {
+          if (error.code === 'WRITE_OUTCOME_UNKNOWN' && error.retryable === false) return {kind:'error',text:uncertainWrite().message}
           return {kind:'error',text:error instanceof PilotError ? error.message : 'Identity operation incomplete. Check local status and server registration.'}
         }
       } }

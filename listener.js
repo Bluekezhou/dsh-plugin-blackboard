@@ -63,6 +63,7 @@ export class Listener {
   constructor(ctx, board, url, { batchMs = 900, retryMs = 1000, pilot, enabled = () => true } = {}) {
     this.enabled = enabled
     this.pilot = pilot
+    this.trusted = !!(pilot || board.responseKeyId)
     this.ctx = ctx
     this.board = board
     this.batchMs = batchMs
@@ -82,7 +83,26 @@ export class Listener {
       this.state = { rows: {}, identities: {}, wakes: {} }
     }
   }
-  start() { for (const row of Object.values(this.state.rows)) this.restart(row.id) }
+  start() { for (const row of Object.values(this.state.rows)) this.restart(row.id, true) }
+  checkLatest(latest, since) {
+    if (!this.trusted) return
+    if (!seq(latest) || latest < since) {
+      throw Object.assign(Error(`CURSOR_ROLLBACK: latest=${seq(latest) ? latest : 'invalid'} below required ${since}; reconcile manually before resuming`),
+        { code:'CURSOR_ROLLBACK', blocked:true, floor:since })
+    }
+  }
+  async checkRecovery(row, signal) {
+    const floor = Math.max(row.next, row.pending?.next ?? 0, row.reconcileThrough ?? 0, ...(row.awaitingAck ?? []))
+    const health = await this.board.request('/health', {signal, timeout:15000})
+    signal?.throwIfAborted()
+    this.checkLatest(health.latest, floor)
+  }
+  block(row, error) {
+    this.workers.get(row.id)?.abort()
+    this.workers.delete(row.id)
+    this.errors.set(row.id, error.message)
+    this.put({ ...row, paused:true, blockedReason:error.message, reconcileThrough:error.floor ?? row.reconcileThrough })
+  }
   close() {
     this.closed = true
     for (const controller of this.workers.values()) controller.abort()
@@ -117,9 +137,15 @@ export class Listener {
     const { action, id, allChannels = false, identity = this.state.identities[sessionId], since,
       broadcast = !allChannels, once = false, manualAck = false, from, replyTo, delivery = 'wake' } = args
     if (action === 'list') return { identity, subscriptions: this.list(sessionId), wakeLimit }
-    if (this.pilot && ['ack','resume','queue','wake'].includes(action)) {
+    if (this.trusted && ['ack','resume','queue','wake'].includes(action)) {
       const before = this.owned(id, sessionId)
-      await this.trustedTarget(before, signal)
+      if (action === 'ack' && before.reconcileThrough !== undefined) throw Error('CURSOR_ROLLBACK: reconcile manually and resume before ACK')
+      if (this.pilot) await this.trustedTarget(before, signal)
+      try { await this.checkRecovery(before, signal) }
+      catch (e) {
+        if (e.blocked && this.state.rows[id] === before) this.block(before,e)
+        throw e
+      }
       if (this.state.rows[id] !== before) throw Error('Subscription changed during authorization')
     }
     if (action === 'bind') {
@@ -182,18 +208,20 @@ export class Listener {
       const rows = { ...this.state.rows }
       delete rows[id]
       this.save({ rows })
-    } else if (['pause','resume'].includes(action)) this.put({ ...row, paused: action === 'pause', blockedReason: action === 'resume' ? undefined : row.blockedReason })
+    } else if (['pause','resume'].includes(action)) this.put({ ...row, paused: action === 'pause',
+      reconcileThrough: action === 'resume' ? undefined : row.reconcileThrough,
+      blockedReason: action === 'resume' ? undefined : row.blockedReason })
     else if (['wake','queue'].includes(action)) this.put({ ...row, delivery: action })
     else throw Error('Invalid subscription action')
     this.restart(id)
     return { ok: true, id, action }
   }
-  restart(id) {
+  restart(id, restoring = false) {
     this.workers.get(id)?.abort()
     this.workers.delete(id)
     this.errors.delete(id)
     const row = this.state.rows[id]
-    if (!row || !this.enabled(row.sessionId) || row.paused || row.awaitingAck || this.closed) return
+    if (!row || !this.enabled(row.sessionId) || row.paused || (row.awaitingAck && !(restoring && this.trusted)) || this.closed) return
     const controller = new AbortController()
     this.workers.set(id, controller)
     void this.loop(id, controller.signal)
@@ -207,6 +235,11 @@ export class Listener {
           await delay(10000, null, { signal })
           continue
         }
+        if (row.awaitingAck) {
+          await this.checkRecovery(row,signal)
+          if (!signal.aborted) { this.workers.delete(id); this.errors.delete(id) }
+          return
+        }
         if (row.pending) await this.deliver(row, signal, true)
         else await this.poll(row, signal)
         if (signal.aborted) return
@@ -216,8 +249,7 @@ export class Listener {
         if (signal.aborted) return
         this.errors.set(id, String(e.message).slice(0, 200))
         if (e.blocked) {
-          this.workers.delete(id)
-          this.put({ ...this.state.rows[id], paused: true, blockedReason: e.message })
+          this.block(this.state.rows[id], e)
           return
         }
         await delay(retry, null, { signal }).catch(() => {})
@@ -273,10 +305,14 @@ export class Listener {
     return messages
   }
   async poll(row, signal) {
-    const read = (since, wait, limit) => this.board.request('/messages', { signal, timeout: 60000,
-      // Older servers ignore direct_only; selectPage still checks every recipient.
-      query: { channel: row.channel, since, to: row.identity, not_from: row.identity,
-        direct_only: row.broadcast === false ? 1 : undefined, wait, limit } })
+    const read = async (since, wait, limit) => {
+      const page = await this.board.request('/messages', { signal, timeout: 60000,
+        // Older servers ignore direct_only; selectPage still checks every recipient.
+        query: { channel: row.channel, since, to: row.identity, not_from: row.identity,
+          direct_only: row.broadcast === false ? 1 : undefined, wait, limit } })
+      this.checkLatest(page.latest, since)
+      return page
+    }
     const start = Date.now()
     const first = await read(row.next, 45, 8)
     let { messages, next, rejections } = this.pilot ? await this.trustedPage(row, first, signal) : selectPage(row, first)
@@ -305,6 +341,7 @@ export class Listener {
   }
   async deliver(row, signal, recovering) {
     const { id, sessionId, pending } = row
+    if (this.trusted && recovering) await this.checkRecovery(row, signal)
     let target = this.ctx.agents.get(sessionId)
     if (!target && !this.archived(sessionId)) {
       await this.ctx.get('sessionController')?.resolveAgent(sessionId)

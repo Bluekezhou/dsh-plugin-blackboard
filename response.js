@@ -4,6 +4,16 @@ import { request as httpRequest } from 'node:http'
 // This is the board's one fixed RFC 9421 profile, not a general SF parser.
 const components = '("@status" "content-digest" "content-type" "bb-request-digest" "@method";req "@target-uri";req)'
 const type = 'application/json; charset=utf-8'
+export function pilotOrigin(url) {
+  const parts = typeof url === 'string' && /^http:\/\/(?:localhost|127\.0\.0\.1):([1-9]\d{0,4})\/?$/.exec(url)
+  if (!parts || parts[1] === '80' || Number(parts[1]) > 65535) throw Error('Pilot requires explicit loopback HTTP port 1–65535 except 80')
+  return `http://127.0.0.1:${parts[1]}`
+}
+
+export function uncertainWrite() {
+  return Object.assign(Error('WRITE_OUTCOME_UNKNOWN (retryable:false): check channel history, note versions or registration first; do not automatically resend.'),
+    { code: 'WRITE_OUTCOME_UNKNOWN', retryable: false })
+}
 const sha = bytes => createHash('sha256').update(bytes).digest()
 const digest = bytes => `sha-256=:${sha(bytes).toString('base64')}:`
 const requireValid = ok => {
@@ -12,7 +22,7 @@ const requireValid = ok => {
 }
 
 export function responseVerifier(base, pin) {
-  requireValid(base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.href === base.origin + '/')
+  requireValid(base.port && base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.href === base.origin + '/')
   requireValid(typeof pin === 'string' && pin.length === 59)
   const der = Buffer.from(pin, 'base64url')
   requireValid(der.toString('base64url') === pin)
@@ -67,7 +77,8 @@ export function responseVerifier(base, pin) {
     const challenge = randomBytes(16).toString('base64url')
     const bytes = Buffer.from(payload ?? '')
     const uri = target.href
-    let received = false
+    signal?.throwIfAborted()
+    let received = false, dispatched = false
     try {
       return await new Promise((resolve, reject) => {
         const req = httpRequest(target, { method, signal, agent: false,
@@ -76,10 +87,12 @@ export function responseVerifier(base, pin) {
           receive(res, method, uri, bytes, challenge).then(resolve, error => { res.destroy(); reject(error) })
         })
         req.on('error', reject)
+        req.once('finish', () => { dispatched = true })
         req.on('upgrade', (_, socket) => { socket.destroy(); reject(Error('upgrade refused')) })
         req.end(bytes)
       })
     } catch (error) {
+      if (method !== 'GET' && (dispatched || received)) throw uncertainWrite()
       signal?.throwIfAborted()
       if (error.code === 'RESPONSE_UNVERIFIED' || (!received && ['ECONNREFUSED','ECONNRESET','ETIMEDOUT'].includes(error.code))) throw error
       requireValid(false)

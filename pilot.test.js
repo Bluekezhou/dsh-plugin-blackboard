@@ -196,7 +196,7 @@ test('rejection counters commit with cursor, survive retry and never consume onc
   const origin = 'http://127.0.0.1:17908', owner = session('owner'), {entry,pem} = synthetic('owner')
   const g = bind(owner,origin,'owner',pem,entry.key_id)
   const page = {messages:[{seq:1,channel:'qa',from:'guest',to:'owner',body:'private text'},
-    {seq:2,channel:'qa',from:'guest',to:'owner',proof:{key_id:'arbitrary'},body:'private text'}],next:2}
+    {seq:2,channel:'qa',from:'guest',to:'owner',proof:{key_id:'arbitrary'},body:'private text'}],next:2,latest:2}
   let checks = 0
   const board = { request:async path => {
     if (path === '/messages') return page
@@ -219,7 +219,7 @@ test('rejection counters commit with cursor, survive retry and never consume onc
   assert.equal(restored.recent(owner.id).length,0)
   assert.doesNotMatch(readFileSync(restored.file,'utf8'),/private text|arbitrary|PRIVATE KEY/)
   entry.revoked_at = 'revoked'
-  board.request = async path => path === '/messages' ? {messages:[],next:5} : entry
+  board.request = async path => path === '/messages' ? {messages:[],next:5,latest:5} : entry
   restored.start()
   for (let i=0; i<100 && !restored.state.rows.sub.paused; i++) await delay(5)
   assert.match(restored.list()[0].blockedReason,/receiver revoked/)

@@ -1,4 +1,4 @@
-import { responseVerifier } from './response.js'
+import { pilotOrigin, responseVerifier, uncertainWrite } from './response.js'
 
 const str = { type: 'string' }
 const bool = { type: 'boolean' }
@@ -127,7 +127,7 @@ function page(data, field, start, count) {
 }
 
 export function createBoard(url, pilot, responsePublicKey) {
-  const base = new URL(url)
+  const base = new URL(pilot || responsePublicKey !== undefined ? pilotOrigin(url) : url)
   check(['http:', 'https:'].includes(base.protocol) && !base.username && !base.password && !base.search && !base.hash, 'Invalid board URL.')
   const verifier = responsePublicKey === undefined ? null : responseVerifier(base, responsePublicKey)
   function httpError(status, raw, path) {
@@ -156,13 +156,19 @@ export function createBoard(url, pilot, responsePublicKey) {
       if (!pilot && method !== 'GET') await request('/health', { signal, timeout: 15000 })
       const {status, value} = await verifier.send(target, method, headers, payload, signal ? AbortSignal.any([deadline, signal]) : deadline)
       if (status < 200 || status >= 300) throw httpError(status, value?.code, path)
-      if (registration) check(status === 202, 'Unexpected registration status')
+      if (registration && status !== 202) throw uncertainWrite()
       return value
     }
-    const res = await fetch(target, {
-      method, redirect: 'error', signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
-      headers, body: payload,
-    })
+    const transportSignal = signal ? AbortSignal.any([deadline, signal]) : deadline
+    transportSignal.throwIfAborted()
+    const mutation = method !== 'GET'
+    let res
+    try {
+      res = await fetch(target, { method, redirect: 'error', signal: transportSignal, headers, body: payload })
+    } catch (error) {
+      if (mutation && error.cause?.code !== 'ECONNREFUSED') throw uncertainWrite()
+      throw error
+    }
     if (!res.ok) {
       let code
       try {
@@ -174,11 +180,18 @@ export function createBoard(url, pilot, responsePublicKey) {
         }
         const raw = JSON.parse(Buffer.concat(chunks).toString('utf8')).code
         if (typeof raw === 'string' && /^[A-Z][A-Z_]{0,63}$/.test(raw)) code = raw
-      } catch { signal?.throwIfAborted() }
+      } catch { if (!mutation) signal?.throwIfAborted() }
       throw httpError(res.status, code, path)
     }
-    if (registration) check(res.status === 202, 'Unexpected registration status')
-    if (res.status === 204) return { ok: true }
+    if (registration && res.status !== 202) throw uncertainWrite()
+    if (res.status === 204 && !mutation) return { ok: true }
+    try { return await readJson(res) }
+    catch (error) {
+      if (mutation) throw uncertainWrite()
+      throw error
+    }
+  }
+  async function readJson(res) {
     const chunks = []
     let length = 0
     for await (const chunk of res.body) {
@@ -239,8 +252,7 @@ export function createBoard(url, pilot, responsePublicKey) {
         reply_to: replyTo, body: content(a.body, a.json),
       } })
       // Legacy servers return the full message. Never retry a possibly committed write.
-      check(Number.isSafeInteger(posted?.seq) && posted.seq > 0 && (posted.ok === undefined || posted.ok === true),
-        'Invalid post receipt. Delivery uncertain; check channel history before retrying.')
+      if (!Number.isSafeInteger(posted?.seq) || posted.seq <= 0 || (posted.ok !== undefined && posted.ok !== true)) throw uncertainWrite()
       return { ok: true, seq: posted.seq }
     }
     check(a.tool === 'note', 'Unknown tool.')
@@ -291,7 +303,11 @@ export function createBoard(url, pilot, responsePublicKey) {
         throw error
       }
     }
-    if (action === 'delete') return record(await write({ method: 'DELETE', query: lock }))
+    if (action === 'delete') {
+      const result = await write({ method: 'DELETE', query: lock })
+      if (result?.deleted !== true && result?.deleted !== a.key) throw uncertainWrite()
+      return record(result)
+    }
     let value, restore
     if (action === 'restore') {
       check(version !== undefined, 'Provide a historical version to restore.')
@@ -301,6 +317,7 @@ export function createBoard(url, pilot, responsePublicKey) {
       value = previous.value
     } else value = content(a.value, a.json)
     const result = await write({ method: 'PUT', body: { ...lock, value }, restore })
+    if (!Number.isSafeInteger(result?.version) || result.version < 1) throw uncertainWrite()
     delete result.value
     return record(result)
   }

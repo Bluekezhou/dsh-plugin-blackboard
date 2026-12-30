@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createBoard } from './board.js'
 import { Listener } from './listener.js'
+import { pilotOrigin } from './pilot.js'
 
 function directory(t) {
   const root = realpathSync(tmpdir()), dir = mkdtempSync(join(root,'bb-response-'))
@@ -23,6 +24,7 @@ function directory(t) {
 const hash = b => createHash('sha256').update(b).digest()
 const digest = b => `sha-256=:${hash(b).toString('base64')}:`
 const rejected = e => e.code === 'RESPONSE_UNVERIFIED' && e.status === undefined && e.blocked === true
+const unknown = e => e.code === 'WRITE_OUTCOME_UNKNOWN' && e.retryable === false && e.status === undefined && /do not automatically resend/.test(e.message)
 
 async function fixture(t) {
   const {publicKey,privateKey} = generateKeyPairSync('ed25519')
@@ -35,6 +37,8 @@ async function fixture(t) {
     state.calls.push({path:req.url,method:req.method,challenge})
     const health = req.url === '/health'
     const mode = health && !['unsupported','wrong-info'].includes(state.mode) ? 'ok' : state.mode
+    if (mode === 'disconnect') return res.destroy()
+    if (mode === 'timeout') return
     const status = mode === 'redirect' ? 302 : mode.startsWith('error') ? 409 : 200
     const text = JSON.stringify(health ? { capabilities:{signed_responses:mode!=='unsupported'},
       response_signing:{public_key:mode==='wrong-info'?'other':pin,key_id:id} } : status === 409 ?
@@ -56,6 +60,7 @@ async function fixture(t) {
   server.listen(0,'127.0.0.1'); await once(server,'listening')
   t.after(async () => { const done=once(server,'close');server.close();server.closeAllConnections();await done })
   state.url = `http://127.0.0.1:${server.address().port}`
+  state.pin = pin
   state.board = createBoard(state.url,undefined,pin)
   return state
 }
@@ -84,11 +89,89 @@ test('unverified error never surfaces HTTP status or triggers retries; health is
   const send=()=>f.board.run({tool:'post',identity:'lab',body:'测试\nbody'})
   for(const mode of ['unsupported','wrong-info']) { f.mode=mode;await assert.rejects(send(),rejected) }
   assert.ok(f.calls.every(c=>c.method==='GET'))
-  f.mode='error-body';await assert.rejects(send(),rejected)
+  f.mode='error-body';await assert.rejects(send(),unknown)
   f.mode='error';await assert.rejects(send(),{status:409,code:'REPLAYED_REQUEST',conflict:false})
   assert.equal(f.calls.filter(c=>c.method==='POST').length,2)
   assert.ok(f.calls.filter(c=>c.method==='POST').every(c=>c.path==='/messages?compact=1'))
 })
+
+test('pilot origins require a non-default explicit port; plain HTTP keeps the legacy URL rules', async t => {
+  const f = await fixture(t)
+  for (const host of ['localhost','127.0.0.1']) {
+    for (const port of ['',':80',':0',':080',':65536']) {
+      const url = `http://${host}${port}`
+      assert.throws(() => pilotOrigin(url))
+      assert.throws(() => createBoard(url,undefined,f.pin))
+      assert.throws(() => createBoard(url,{}))
+    }
+  }
+  assert.doesNotThrow(() => createBoard('http://localhost:80'))
+  assert.doesNotThrow(() => createBoard('http://example.org'))
+  const url = f.url.replace('127.0.0.1','localhost') + '/'
+  assert.equal(pilotOrigin(url), f.url)
+  assert.equal((await createBoard(url,undefined,f.pin).request('/health')).capabilities.signed_responses,true)
+})
+
+test('post-dispatch timeout, disconnect and invalid receipts never retry, preflight is distinct', async t => {
+  const f = await fixture(t)
+  for (const board of [f.board,createBoard(f.url)]) {
+    for (const [method,mode] of [['POST','timeout'],['PUT','disconnect'],['DELETE','disconnect']]) {
+      f.mode=mode
+      const start=f.calls.length
+      await assert.rejects(board.request(method==='POST'?'/messages':'/notes/demo',{
+        method,body:method==='DELETE'?undefined:{body:'sample'},timeout:300,
+      }),unknown)
+      assert.deepEqual(f.calls.slice(start).filter(c=>c.method!=='GET').map(c=>c.method),[method])
+    }
+  }
+  const n=f.calls.length
+  const pilot={headers:async()=>{throw Error('capability unavailable')}}
+  await assert.rejects(createBoard(f.url,pilot,f.pin).request('/messages',{method:'POST'}),e=>!e.code && /capability/.test(e.message))
+  assert.equal(f.calls.length,n)
+})
+
+for (const mode of ['pin','signedPilot']) {
+  test(`${mode}: rollback on empty first or second page preserves the original cursor`,async t=>{
+    for(const second of [false,true]) {
+      const ctx={profileContext:{dir:directory(t)},workspaceRegistry:{archivedSessionIds:[]},agents:{get:()=>({})}}
+      const pilot=mode==='signedPilot'?{receiver:async()=>{},verifyItem:async()=>({seq:6})}:undefined
+      const requests=[]
+      const board={responseKeyId:pilot?undefined:'test',request:async (path,{query})=>{
+        if(path==='/health')return {latest:5}
+        requests.push(query.since)
+        if(second && requests.length===1)return {messages:[{seq:6,channel:'general',from:'sender',to:'lab',body:'x'}],next:6,latest:6}
+        return {messages:[],next:query.since,latest:query.since-1}
+      }}
+      const l=new Listener(ctx,board,'lab',{pilot,batchMs:1})
+      t.after(()=>l.close())
+      l.put({id:'s',sessionId:'main',next:5,channel:'general',identity:'lab'})
+      l.start()
+      for(let i=0;i<100&&!l.state.rows.s.paused;i++)await delay(5)
+      const row=l.state.rows.s
+      assert.match(row.blockedReason,/CURSOR_ROLLBACK.*reconcile manually/)
+      assert.equal(row.reconcileThrough,second?6:5)
+      assert.equal(row.next,5);assert.equal(row.pending,undefined);assert.equal(row.paused,true)
+      assert.deepEqual(requests,second?[5,6]:[5]);assert.equal(l.workers.size,0)
+      if(second)await assert.rejects(l.control('main',{action:'resume',id:'s'}),/CURSOR_ROLLBACK/)
+    }
+  })
+  test(`${mode}: restored pending and once ACK survive rollback without redelivery or acknowledgement`,async t=>{
+    const ctx={profileContext:{dir:directory(t)},workspaceRegistry:{archivedSessionIds:[]},agents:{get:()=>null}}
+    const pilot=mode==='signedPilot'?{receiver:async()=>{}}:undefined
+    const board={responseKeyId:pilot?undefined:'test',request:async path=>{assert.equal(path,'/health');return {latest:7}}}
+    const init=new Listener(ctx,board,'lab',{pilot})
+    const pending={id:'pending',next:9,messages:[{seq:9}]}
+    init.put({id:'p',sessionId:'main',next:6,pending})
+    init.put({id:'a',sessionId:'main',next:9,once:true,manualAck:true,awaitingAck:[9]})
+    init.close()
+    const l=new Listener(ctx,board,'lab',{pilot});t.after(()=>l.close());l.start()
+    for(let i=0;i<100&&l.workers.size;i++)await delay(5)
+    for(const row of Object.values(l.state.rows)) { assert.ok(row.paused);assert.match(row.blockedReason,/CURSOR_ROLLBACK/) }
+    await assert.rejects(l.control('main',{action:'ack',id:'a',seqs:[9]}),/reconcile manually/)
+    assert.deepEqual(l.state.rows.p.pending,pending);assert.equal(l.state.rows.p.next,6)
+    assert.deepEqual(l.state.rows.a.awaitingAck,[9]);assert.equal(l.state.rows.a.next,9)
+  })
+}
 
 test('unverified poll pauses without cursor or ACK advancement and uses separate checkpoints', async t => {
   const f=await fixture(t),dir=directory(t)
