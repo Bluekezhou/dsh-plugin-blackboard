@@ -238,7 +238,8 @@ test('RC: owner enrollment, independent approval, routing, restart and local dis
   const { startServer } = await import(pathToFileURL(join(upstream,'server.mjs')))
   const { administer } = await import(pathToFileURL(join(upstream,'trust.mjs')))
   const dataDir = join(dir,'signed')
-  const signed = await startServer({host:'127.0.0.1',port:0,dataDir,signed:true})
+  const responseSigning = process.env.BB_RESPONSE_TEST === '1'
+  const signed = await startServer({host:'127.0.0.1',port:0,dataDir,signed:true,responseSigning})
   const anon = await startServer({host:'127.0.0.1',port:0,dataDir:join(dir,'anon')})
   t.after(async () => { await signed.close(); await anon.close() })
   const tempStore = async () => {
@@ -265,6 +266,7 @@ test('RC: owner enrollment, independent approval, routing, restart and local dis
   const run = (agent,name,args) => registry.getAll(agent).find(x=>x.name===`blackboard_${name}`).execute(args,{agent,signal})
   const send = agent => run(agent,'post',{body:'synthetic'})
   const config = {signedOrigin:signed.url,signedSessions:[owner.id]}
+  if (responseSigning) config.signedResponsePublicKey = JSON.parse(readFileSync(join(dataDir,'response-identity.json'),'utf8')).public_key
   start({})
   assert.equal(command,undefined)
   const {subscription} = await run(owner,'subscribe',{action:'subscribe',identity:'guest',since:0,channel:'old'})
@@ -320,7 +322,8 @@ test('loopback: signed writes, pinned group delivery, truncation, recovery and r
   const { startServer } = await import(pathToFileURL(join(upstream, 'server.mjs')))
   const { administer } = await import(pathToFileURL(join(upstream, 'trust.mjs')))
   const dataDir = join(dir, 'server')
-  const server = await startServer({ host: '127.0.0.1', port: 0, dataDir, signed: true })
+  const responseSigning = process.env.BB_RESPONSE_TEST === '1'
+  const server = await startServer({ host: '127.0.0.1', port: 0, dataDir, signed: true, responseSigning })
   t.after(() => server.close())
   const origin = server.url
   async function enroll(agent) {
@@ -336,7 +339,8 @@ test('loopback: signed writes, pinned group delivery, truncation, recovery and r
   b.inject = m => inbox.push(m)
   const author = await enroll(a), receiver = await enroll(b)
   receiver.peers = { sender: author.keyId }
-  const pilot = createPilot(ctx, origin), board = createBoard(origin, pilot)
+  const pin = responseSigning ? JSON.parse(readFileSync(join(dataDir,'response-identity.json'),'utf8')).public_key : undefined
+  const pilot = createPilot(ctx, origin), board = createBoard(origin, pilot, pin)
   const write = args => board.run({ identity: a.id, ...args }, undefined, a)
   const legacy = createBoard(origin)
   await legacy.run({ tool:'note',action:'set',key:'legacy',value:'unsigned',identity:'guest',ifVersion:0 })

@@ -74,7 +74,8 @@ export class Listener {
     this.closed = false
     const dir = join(ctx.profileContext.dir, 'blackboard')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    this.file = join(dir, (pilot ? 'signed-v1-' : '') + createHash('sha256').update(url).digest('hex') + '.json')
+    const scope = board.responseKeyId ? `response-v1-${board.responseKeyId}-` : ''
+    this.file = join(dir, scope + (pilot ? 'signed-v1-' : '') + createHash('sha256').update(url).digest('hex') + '.json')
     try { this.state = JSON.parse(readFileSync(this.file, 'utf8')) }
     catch (e) {
       if (e.code !== 'ENOENT') throw e

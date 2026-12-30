@@ -86,11 +86,15 @@ export default class Blackboard {
     const signedIds = new Set(ids)
     const selected = id => config?.signedPilot === true || signedIds.has(id)
     const make = (url, pilot, enabled) => {
-      const api = createBoard(url, pilot)
+      const pin = pilot ? config.signedResponsePublicKey ?? config.responsePublicKey : config?.responsePublicKey
+      const api = createBoard(url, pilot, pin)
       return { api, pilot, listener:new Listener(ctx, api, url, { pilot, enabled }) }
     }
+    if (config?.signedResponsePublicKey !== undefined && (!ids && !config.signedPilot || typeof config.signedResponsePublicKey !== 'string')) throw Error('Invalid signed response pin configuration')
+    if (config?.responsePublicKey !== undefined && (!config.url || typeof config.responsePublicKey !== 'string' || (config.signedPilot && config.signedResponsePublicKey !== undefined))) throw Error('Explicit URL and unambiguous response pin required')
+    if (ids && config.responsePublicKey !== undefined && config.signedResponsePublicKey === undefined) throw Error('Mixed mode needs a separate signedResponsePublicKey for the signed origin')
     const origin = config?.signedPilot ? pilotOrigin(config.url) : ids ? pilotOrigin(config.signedOrigin) : undefined
-    const standard = config?.signedPilot ? undefined : make(boardUrl(config), undefined, id => !selected(id))
+    const standard = config?.signedPilot ? undefined : make(config?.responsePublicKey !== undefined ? pilotOrigin(config.url) : boardUrl(config), undefined, id => !selected(id))
     const signed = origin && make(origin, createPilot(ctx,origin), selected)
     const route = id => selected(id) ? signed : standard
     if (signed) {

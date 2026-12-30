@@ -1,3 +1,5 @@
+import { responseVerifier } from './response.js'
+
 const str = { type: 'string' }
 const bool = { type: 'boolean' }
 const nat = { type: 'integer', minimum: 0 }
@@ -124,10 +126,17 @@ function page(data, field, start, count) {
   return { ...data, [field]: rows, ...(end < list.length && { nextOffset: end }) }
 }
 
-export function createBoard(url, pilot) {
+export function createBoard(url, pilot, responsePublicKey) {
   const base = new URL(url)
   check(['http:', 'https:'].includes(base.protocol) && !base.username && !base.password && !base.search && !base.hash, 'Invalid board URL.')
-  async function request(path, { query = {}, method = 'GET', body, signal, timeout = 65_000, restore } = {}, agent) {
+  const verifier = responsePublicKey === undefined ? null : responseVerifier(base, responsePublicKey)
+  function httpError(status, raw, path) {
+    const code = typeof raw === 'string' && /^[A-Z][A-Z_]{0,63}$/.test(raw) ? raw : undefined
+    const conflict = [409,428].includes(status) && (code ? ['NOTE_VERSION_CONFLICT','NOTE_VERSION_REQUIRED'].includes(code) : !pilot && !verifier && path.startsWith('/notes/'))
+    const hint = conflict ? ': re-read current version and merge before retrying' : code === 'REPLAYED_REQUEST' ? ': check prior outcome; do not resend' : ''
+    return Object.assign(new Error(`Blackboard HTTP ${status}${code ? ' ' + code : ''}${hint}`), { status, code, conflict })
+  }
+  async function request(path, { query = {}, method = 'GET', body, signal, timeout = 65_000, restore, registration } = {}, agent) {
     check(/^\/(?!\/)/.test(path), 'Expected absolute board path.')
     const target = new URL(base.href.replace(/\/$/, '') + path)
     for (const [key, value] of Object.entries(query)) {
@@ -136,9 +145,19 @@ export function createBoard(url, pilot) {
     const deadline = AbortSignal.timeout(timeout)
     const payload = body === undefined ? undefined : JSON.stringify(body)
     const headers = body === undefined ? {} : { 'content-type': 'application/json' }
-    if (pilot && method !== 'GET') {
+    if (registration) {
+      check(pilot && method === 'POST' && path === '/identities/register' && !target.search, 'Invalid registration route')
+      Object.assign(headers, registration)
+    } else if (pilot && method !== 'GET') {
       Object.assign(headers, await pilot.headers(request, agent, target, method, payload, signal, restore))
       pilot.live(agent)
+    }
+    if (verifier) {
+      if (!pilot && method !== 'GET') await request('/health', { signal, timeout: 15000 })
+      const {status, value} = await verifier.send(target, method, headers, payload, signal ? AbortSignal.any([deadline, signal]) : deadline)
+      if (status < 200 || status >= 300) throw httpError(status, value?.code, path)
+      if (registration) check(status === 202, 'Unexpected registration status')
+      return value
     }
     const res = await fetch(target, {
       method, redirect: 'error', signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
@@ -156,10 +175,9 @@ export function createBoard(url, pilot) {
         const raw = JSON.parse(Buffer.concat(chunks).toString('utf8')).code
         if (typeof raw === 'string' && /^[A-Z][A-Z_]{0,63}$/.test(raw)) code = raw
       } catch { signal?.throwIfAborted() }
-      const conflict = [409,428].includes(res.status) && (code ? ['NOTE_VERSION_CONFLICT','NOTE_VERSION_REQUIRED'].includes(code) : !pilot && path.startsWith('/notes/'))
-      const hint = conflict ? ': re-read current version and merge before retrying' : code === 'REPLAYED_REQUEST' ? ': check prior outcome; do not resend' : ''
-      throw Object.assign(new Error(`Blackboard HTTP ${res.status}${code ? ' ' + code : ''}${hint}`), { status: res.status, code, conflict })
+      throw httpError(res.status, code, path)
     }
+    if (registration) check(res.status === 202, 'Unexpected registration status')
     if (res.status === 204) return { ok: true }
     const chunks = []
     let length = 0
@@ -266,7 +284,10 @@ export function createBoard(url, pilot) {
             error.updatedAt = new Date(current.updated_at).toISOString()
             error.message += `; updatedAt=${error.updatedAt}`
           }
-        } catch { signal?.throwIfAborted() } // Preserve original conflict if deleted or offline.
+        } catch (e) {
+          signal?.throwIfAborted()
+          if (e.blocked) throw e // Never hide an unverified metadata response.
+        }
         throw error
       }
     }
@@ -283,5 +304,5 @@ export function createBoard(url, pilot) {
     delete result.value
     return record(result)
   }
-  return { request, run }
+  return { request, run, responseKeyId: verifier?.keyId }
 }

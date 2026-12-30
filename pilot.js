@@ -203,10 +203,8 @@ export function createPilot(ctx, origin) {
       const payload = JSON.stringify({identity:g.identity,public_key})
       const url = new URL('/identities/register',origin)
       const headers = signHeaders(g,url,'POST',payload)
-      const res = await fetch(url,{method:'POST',body:payload,headers:{...headers,'content-type':'application/json'},
-        redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])})
-      await res.body?.cancel()
-      need(res.status === 202, `registration HTTP ${res.status}; check status and administrator before retrying`)
+      const receipt = await request(url.pathname,{method:'POST',body:JSON.parse(payload),registration:headers,signal,timeout:15000})
+      need(receipt?.status === 'pending' && receipt.identity === g.identity && receipt.key_id === g.keyId, 'unexpected registration receipt')
       return info(g)
     }
     if (op === 'disable' && encoded(arg,43) && !fp) {
