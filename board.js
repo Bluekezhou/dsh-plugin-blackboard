@@ -126,10 +126,19 @@ function page(data, field, start, count) {
   return { ...data, [field]: rows, ...(end < list.length && { nextOffset: end }) }
 }
 
+const pinnedTransports = new WeakMap()
+export function isPinnedTransport(request, origin) {
+  return pinnedTransports.get(request) === origin
+}
+
 export function createBoard(url, pilot, responsePublicKey) {
   const base = new URL(pilot || responsePublicKey !== undefined ? pilotOrigin(url) : url)
   check(['http:', 'https:'].includes(base.protocol) && !base.username && !base.password && !base.search && !base.hash, 'Invalid board URL.')
   const verifier = responsePublicKey === undefined ? null : responseVerifier(base, responsePublicKey)
+  if (pilot) {
+    check(!pilot.origin || pilot.origin === base.origin, 'Signing origin differs from board origin.')
+    check(base.hostname.startsWith('127.') || verifier, 'Non-loopback author signing requires an independently pinned response key.')
+  }
   function httpError(status, raw, path) {
     const code = typeof raw === 'string' && /^[A-Z][A-Z_]{0,63}$/.test(raw) ? raw : undefined
     const conflict = [409,428].includes(status) && (code ? ['NOTE_VERSION_CONFLICT','NOTE_VERSION_REQUIRED'].includes(code) : !pilot && !verifier && path.startsWith('/notes/'))
@@ -321,5 +330,6 @@ export function createBoard(url, pilot, responsePublicKey) {
     delete result.value
     return record(result)
   }
+  if (verifier && pilot) pinnedTransports.set(request,base.origin)
   return { request, run, responseKeyId: verifier?.keyId }
 }

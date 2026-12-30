@@ -97,7 +97,7 @@ test('unverified error never surfaces HTTP status or triggers retries; health is
 
 test('pilot origins require a non-default explicit port; plain HTTP keeps the legacy URL rules', async t => {
   const f = await fixture(t)
-  for (const host of ['localhost','127.0.0.1']) {
+  for (const host of ['localhost','127.0.0.1','192.0.2.40']) {
     for (const port of ['',':80',':0',':080',':65536']) {
       const url = `http://${host}${port}`
       assert.throws(() => pilotOrigin(url))
@@ -107,6 +107,11 @@ test('pilot origins require a non-default explicit port; plain HTTP keeps the le
   }
   assert.doesNotThrow(() => createBoard('http://localhost:80'))
   assert.doesNotThrow(() => createBoard('http://example.org'))
+  for(const host of ['0.0.0.0','255.255.255.255','192.0.2.040','192.0.2.256','127.1','0x7f000001','example.org','[::1]']) {
+    assert.throws(()=>createBoard(`http://${host}:8123`,undefined,f.pin))
+  }
+  for(const suffix of ['/api','?test','#x','\\path']) assert.throws(()=>pilotOrigin('http://192.0.2.40:8123'+suffix))
+  assert.equal(pilotOrigin('http://192.0.2.40:8123/'),'http://192.0.2.40:8123')
   const url = f.url.replace('127.0.0.1','localhost') + '/'
   assert.equal(pilotOrigin(url), f.url)
   assert.equal((await createBoard(url,undefined,f.pin).request('/health')).capabilities.signed_responses,true)
@@ -194,10 +199,12 @@ test('upstream response-only mode: independent pin, search, compact post, versio
   {skip:!upstream || process.env.BB_RESPONSE_TEST!=='1'},async t=>{
     const dataDir=directory(t)
     const {startServer}=await import(pathToFileURL(join(upstream,'server.mjs')))
-    const server=await startServer({host:'127.0.0.1',port:0,dataDir,responseSigning:true})
+    const server=await startServer({host:process.env.BB_IPV4_TEST==='1'?'192.0.2.40':'127.0.0.1',port:0,dataDir,responseSigning:true})
     t.after(()=>server.close())
     const {public_key}=JSON.parse(readFileSync(join(dataDir,'response-identity.json'),'utf8'))
     const api=createBoard(server.url,undefined,public_key)
+    const wrong=generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'der'}).toString('base64url')
+    await assert.rejects(createBoard(server.url,undefined,wrong).run({tool:'post',identity:'lab',body:'must not write'}),rejected)
     assert.equal((await api.request('/health')).capabilities.signed_requests,false)
     assert.deepEqual(await api.run({tool:'post',identity:'lab',body:'测试 + demo'}),{ok:true,seq:1})
     assert.equal((await api.run({tool:'search',q:'测试 + demo'})).results[0].seq,1)

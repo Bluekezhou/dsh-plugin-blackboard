@@ -230,6 +230,27 @@ test('rejection counters commit with cursor, survive retry and never consume onc
 // Optional pinned upstream checkout. No implicit lookup of a live service or CLI config.
 const upstream = process.env.BB_PILOT_SOURCE
 const sdk = process.env.BB_TEST_SDK
+const testHost = process.env.BB_IPV4_TEST === '1' ? '192.0.2.40' : '127.0.0.1'
+
+test('IPv4: signing requires an independently pinned transport for exactly this origin', async t => {
+  const {ctx,bind}=host(t)
+  const a=session('main'), {entry,pem}=synthetic('main')
+  const origin='http://192.0.2.40:17931', other='http://192.0.2.41:17931'
+  bind(a,origin,'main',pem,entry.key_id)
+  const pilot=createPilot(ctx,origin)
+  const pin=synthetic('server').entry.public_key
+  assert.throws(()=>createBoard(origin,pilot),/independently pinned/)
+  assert.throws(()=>createBoard(other,pilot,pin),/differs/)
+  assert.throws(()=>new Blackboard(ctx,{signedPilot:true,url:origin}),/independently pinned/)
+  const signed=createBoard(origin,pilot,pin)
+  assert.ok(signed.responseKeyId)
+  const signal=AbortSignal.timeout(1000)
+  for (const request of [createBoard(origin).request,createBoard(other,createPilot(ctx,other),pin).request]) {
+    assert.equal((await pilot.identityOperations(request)(a,'register main',signal)).kind,'error')
+    await assert.rejects(pilot.headers(request,a,new URL(origin+'/messages'),'POST','{}',signal),/pinned transport/)
+  }
+})
+
 test('domain only: enrollment, independent approval, routing, restart and disable (not Gateway authentication)', {skip:!upstream || !sdk,timeout:30000}, async t => {
   const { ctx, dir, agents } = host(t)
   const resolve = createRequire(join(sdk,'package.json')).resolve
@@ -239,7 +260,7 @@ test('domain only: enrollment, independent approval, routing, restart and disabl
   const { administer } = await import(pathToFileURL(join(upstream,'trust.mjs')))
   const dataDir = join(dir,'signed')
   const responseSigning = process.env.BB_RESPONSE_TEST === '1'
-  const signed = await startServer({host:'127.0.0.1',port:0,dataDir,signed:true,responseSigning})
+  const signed = await startServer({host:testHost,port:0,dataDir,signed:true,responseSigning})
   const anon = await startServer({host:'127.0.0.1',port:0,dataDir:join(dir,'anon')})
   t.after(async () => { await signed.close(); await anon.close() })
   const tempStore = async () => {
@@ -254,7 +275,8 @@ test('domain only: enrollment, independent approval, routing, restart and disabl
   const hooks = {}, cleanup = []
   const commands = {register(def) { command = def; return () => { command = undefined } }}
   const services = []
-  Object.assign(ctx,{get:key => ({commands,credentials:store})[key], plugin: type => services.push(type),
+  const warnings=[]
+  Object.assign(ctx,{logger:{warn:text=>warnings.push(text)},get:key => ({commands,credentials:store})[key], plugin: type => services.push(type),
     effect:fn => cleanup.push(fn()), on:(key,fn) => { hooks[key]=fn }, skills:{register(){}},tools:{include:r=>{registry=r}}})
   const close = () => { for(const fn of cleanup.splice(0).reverse()) if(typeof fn === 'function') fn() }
   t.after(close)
@@ -275,7 +297,20 @@ test('domain only: enrollment, independent approval, routing, restart and disabl
   assert.equal(services.length,0)
   const {subscription} = await run(owner,'subscribe',{action:'subscribe',identity:'guest',since:0,channel:'old'})
   await run(owner,'subscribe',{action:'pause',id:subscription.id})
-  close(); start(config)
+  const existing = (await run(other,'subscribe',{action:'subscribe',identity:'outside',channel:'kept',since:0})).subscription
+  await run(other,'subscribe',{action:'pause',id:existing.id})
+  close()
+  if (testHost === '192.0.2.40') {
+    start({...config,signedResponsePublicKey:undefined})
+    assert.equal(warnings.length,1)
+    await assert.rejects(send(owner),/no anonymous fallback/)
+    assert.equal((await run(other,'read',{action:'health'})).result.latest,0)
+    assert.equal((await run(other,'subscribe',{action:'list'})).subscriptions[0].id,existing.id)
+    assert.equal(services.length,0)
+    close()
+  }
+  start(config)
+  assert.equal((await run(other,'subscribe',{action:'list'})).subscriptions[0].id,existing.id)
   assert.equal((await run(owner,'subscribe',{action:'list'})).subscriptions.length,0)
   for(const agent of [child,fork,owner]) await assert.rejects(send(agent),/derived|no approved/)
   assert.equal(services.length,1)
@@ -319,17 +354,19 @@ test('domain only: enrollment, independent approval, routing, restart and disabl
   assert.equal(restored.next,0)
 })
 
-test('loopback: signed writes, pinned group delivery, truncation, recovery and revocation', { skip: !upstream, timeout: 30000 }, async t => {
+test('isolated HTTP: signed writes, pinned group delivery, truncation, recovery and revocation', { skip: !upstream, timeout: 30000 }, async t => {
   const { ctx, dir, bind } = host(t)
   const { startServer } = await import(pathToFileURL(join(upstream, 'server.mjs')))
   const { administer } = await import(pathToFileURL(join(upstream, 'trust.mjs')))
   const dataDir = join(dir, 'server')
   const responseSigning = process.env.BB_RESPONSE_TEST === '1'
-  const server = await startServer({ host: '127.0.0.1', port: 0, dataDir, signed: true, responseSigning })
+  const server = await startServer({ host: testHost, port: 0, dataDir, signed: true, responseSigning })
   t.after(() => server.close())
   const origin = server.url
+  const pin = responseSigning ? JSON.parse(readFileSync(join(dataDir,'response-identity.json'),'utf8')).public_key : undefined
   async function enroll(agent) {
     const env = { HOME: dir, XDG_CONFIG_HOME: dir, BB_NAME: agent.id, BB_URL: origin }
+    if (pin) Object.assign(env,{BB_SERVER_ORIGIN:origin,BB_SERVER_PUBLIC_KEY:pin})
     const cli = async (...args) => JSON.parse((await promisify(execFile)(process.execPath, [join(upstream,'bb.mjs'), ...args], { env, timeout: 5000 })).stdout)
     const { key_id } = await cli('identity','init')
     await cli('identity','register')
@@ -341,7 +378,6 @@ test('loopback: signed writes, pinned group delivery, truncation, recovery and r
   b.inject = m => inbox.push(m)
   const author = await enroll(a), receiver = await enroll(b)
   receiver.peers = { sender: author.keyId }
-  const pin = responseSigning ? JSON.parse(readFileSync(join(dataDir,'response-identity.json'),'utf8')).public_key : undefined
   const pilot = createPilot(ctx, origin), board = createBoard(origin, pilot, pin)
   const write = args => board.run({ identity: a.id, ...args }, undefined, a)
   const legacy = createBoard(origin)
@@ -373,7 +409,7 @@ test('loopback: signed writes, pinned group delivery, truncation, recovery and r
   listener.put({ ...row, pending: { ...selected, id:'recover' } })
   assert.doesNotMatch(readFileSync(listener.file,'utf8'), /sample|PRIVATE KEY|privatePem/)
   listener.close()
-  const resumed = new Listener(ctx,board,origin,{pilot,batchMs:0})
+  let resumed = new Listener(ctx,board,origin,{pilot,batchMs:0})
   t.after(() => resumed.close())
   const checkpoint = resumed.state.rows.sub
   const changed = structuredClone(checkpoint)
@@ -390,7 +426,15 @@ test('loopback: signed writes, pinned group delivery, truncation, recovery and r
   for (let i = 0; i < 200 && !resumed.state.rows[subscription.id].awaitingAck; i++) await delay(5)
   assert.deepEqual(resumed.state.rows[subscription.id].awaitingAck,[1])
   assert.equal(JSON.parse(inbox[1].content[0].text.split('\n')[1])[0].messages[0].channel,'qa')
-  assert.equal((await resumed.control(b.id,{ action:'ack',id:subscription.id,seqs:[1] })).unsubscribed,true)
+  resumed.close()
+  const afterRestart=new Listener(ctx,board,origin,{pilot,batchMs:0})
+  afterRestart.start()
+  t.after(()=>afterRestart.close())
+  assert.deepEqual(afterRestart.state.rows[subscription.id].awaitingAck,[1])
+  assert.equal((await afterRestart.control(b.id,{ action:'ack',id:subscription.id,seqs:[1] })).unsubscribed,true)
+  assert.equal(inbox.length,2)
+  afterRestart.close()
+  resumed=new Listener(ctx,board,origin,{pilot,batchMs:0})
   await post()
   const next = await resumed.trustedPage({ ...row, next:1 },await board.request('/messages',{query:{since:1,to:b.id}}),signal)
   resumed.put({ ...row, next:1, pending:{ ...next,id:'revoked' } })

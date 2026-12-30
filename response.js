@@ -1,13 +1,17 @@
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
+import { isIPv4 } from 'node:net'
 
 // This is the board's one fixed RFC 9421 profile, not a general SF parser.
 const components = '("@status" "content-digest" "content-type" "bb-request-digest" "@method";req "@target-uri";req)'
 const type = 'application/json; charset=utf-8'
 export function pilotOrigin(url) {
-  const parts = typeof url === 'string' && /^http:\/\/(?:localhost|127\.0\.0\.1):([1-9]\d{0,4})\/?$/.exec(url)
-  if (!parts || parts[1] === '80' || Number(parts[1]) > 65535) throw Error('Pilot requires explicit loopback HTTP port 1–65535 except 80')
-  return `http://127.0.0.1:${parts[1]}`
+  // Validate the literal first: URL alone would accept numeric aliases and strip :80.
+  const parts = typeof url === 'string' && /^http:\/\/(localhost|[0-9.]+):([1-9]\d{0,4})\/?$/.exec(url)
+  const host = parts && (parts[1] === 'localhost' ? '127.0.0.1' : parts[1])
+  if (!host || !isIPv4(host) || host === '0.0.0.0' || host === '255.255.255.255' ||
+      parts[2] === '80' || Number(parts[2]) > 65535) throw Error('Pilot requires explicit IPv4 HTTP origin and port 1–65535 except 80')
+  return `http://${host}:${parts[2]}`
 }
 
 export function uncertainWrite() {
@@ -22,7 +26,7 @@ const requireValid = ok => {
 }
 
 export function responseVerifier(base, pin) {
-  requireValid(base.port && base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.href === base.origin + '/')
+  requireValid(base.href === pilotOrigin(base.origin) + '/')
   requireValid(typeof pin === 'string' && pin.length === 59)
   const der = Buffer.from(pin, 'base64url')
   requireValid(der.toString('base64url') === pin)

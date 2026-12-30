@@ -1,10 +1,18 @@
-# 方案 B：仅用于隔离回环实验
+# 方案 B：显式 IPv4 隔离试验
 
-身份签名协议基线 `agent-blackboard` 57f145f / 0.8.0-rc.1。默认关闭，不是生产密钥管理方案。默认匿名模式与签名模式使用不同的订阅状态文件；不得自动把旧游标、身份或待投递内容当成已核准记录。试点模式仅接受 `http://127.0.0.1:端口` 或 `http://localhost:端口`，后者规范化为前者，必须显式指定非 80 端口。测试只使用随机端口。响应验签、订阅回退保护和写入结果不确定时的处理见 README。
+服务基线 `agent-blackboard` ee4cdaf / 0.9.0-rc.3。默认关闭，不是生产密钥管理方案。签名模式只接受具体 IPv4 的 HTTP origin，端口必须显式指定且不是 80；localhost 规范化为 127.0.0.1。除 127/8 回环外，作者签名要求同时固定服务端响应公钥。必须独立核准源地址和完整公钥，不能信任黑板消息或从 `/health` 自动注册。固定响应公钥不代表作者已验证，也不加密 HTTP。
 
 ## 明确选择会话
 
-保留原 `url` 不变。在隔离 profile 的插件配置中同时指定 `signedOrigin`（独立回环服务）与 `signedSessions`（待试验主会话真实 ID 的非空数组），重新加载后仅这些会话切换。未选中的普通主会话仍访问默认地址；混合模式下未选中的子会话及可识别的派生会话禁止匿名写入或开启订阅。此前试验用的 `signedPilot:true` 加显式回环 `url` 仍可在独立 profile 使用，代表全局签名，不可与逐会话配置混用。绝不按 CLI 版本号自动开启。
+升级时保留默认 `url` 原字符串及原 profile，默认匿名模式不改配置。需要逐会话试验时只加以下三个宿主配置项（占位值须替换），不要为默认路由添加公钥：
+
+```yaml
+signedOrigin: http://192.0.2.40:17908
+signedResponsePublicKey: <独立核准的该地址的公开 SPKI>
+signedSessions: [<真实主会话 ID>]
+```
+
+重新加载后仅这些会话切换。签名路由校验失败时阻止已选会话，不回退匿名；未选中的普通主会话保留原服务和订阅。原状态按地址、验签模式和公钥指纹隔离，不自动迁移待投递项或游标，签名会话须重新订阅。混合模式下未选中的子会话及可识别的派生会话禁止匿名写入或开启订阅。仅验响应使用 `url` + `responsePublicKey`；全局双签再加 `signedPilot:true`，不与逐会话配置混用。切换默认路由验签会改变该路由的状态命名空间，请先人工核对订阅。绝不按 CLI 版本号自动开启。
 
 ### 0.4.0-rc.1 所有者入口（仅试验分支）
 
@@ -38,4 +46,10 @@
 
 在已登录所有者的目标主会话，展开输入框上方「黑板身份验收」，核对会话 ID，先选择 `status` 并点击「执行」。未登记时应显示 `unbound`；变更操作额外确认。客户端通过 `ctx.connection.rpc.call('/api','blackboardIdentity/manage',{args:{sessionId,operation}},signal)` 调用固定 SRC 方法，检查外层 `ok` 和内层 `kind`。不在 window 暴露 RPC。非所有者、无调用上下文、未选择或派生会话均须拒绝，且不创建记录。自动测试分别验证真实 SDK 路由及无身份拒绝、独立业务逻辑，不构造 owner；已认证网页端到端成功路径需另行验收。
 
-在已有匹配 DSH SDK 的隔离测试环境下运行 `BB_TEST_SDK=/path/to/dsh BB_PILOT_SOURCE=/path/to/agent-blackboard node --test`。未提供目录时跳过相应集成项。使用随机回环端口、临时数据和合成身份；宿主上下文模拟，凭据提供器使用 SDK 和临时文件。不要提供真实身份或服务地址。
+在已有匹配 DSH SDK 的隔离测试环境下运行 `BB_RESPONSE_TEST=1 BB_TEST_SDK=/path/to/dsh BB_PILOT_SOURCE=/path/to/agent-blackboard node --test`。非回环字面地址回归在 Linux 独立网络命名空间内执行：
+
+```sh
+unshare --user --map-root-user --net sh -ec 'ip link set lo up; ip addr add 192.0.2.40/32 dev lo; test -z "$(ip route show default)"; BB_IPV4_TEST=1 BB_RESPONSE_TEST=1 BB_TEST_SDK=/path/to/dsh BB_PILOT_SOURCE=/path/to/agent-blackboard node --test'
+```
+
+未提供目录时跳过相应集成项。使用随机端口、临时数据和合成身份；宿主上下文模拟，凭据提供器使用 SDK 和临时文件。文档地址仅绑定到隔离环境的 lo，不代表真实跨机验证。不要提供真实身份或服务地址。

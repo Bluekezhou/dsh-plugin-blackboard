@@ -2,6 +2,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { main } from './listener.js'
 import { pilotOrigin, uncertainWrite } from './response.js'
+import { isPinnedTransport } from './board.js'
 export { pilotOrigin }
 
 const hash = data => createHash('sha256').update(data).digest('base64url')
@@ -30,6 +31,10 @@ function names(to) {
 
 export function createPilot(ctx, origin) {
   need(pilotOrigin(origin) === origin, 'noncanonical origin')
+  const remote = !new URL(origin).hostname.startsWith('127.')
+  function transport(request) {
+    need(!remote || isPinnedTransport(request,origin), 'use the pinned transport for this origin')
+  }
   const profile = ctx.profileContext.dir
   const live = agent => need(main(agent) && agent.id === agent.session.id && ctx.agents.get(agent.id) === agent &&
     ctx.profileContext.dir === profile && !ctx.workspaceRegistry.archivedSessionIds.includes(agent.id), 'live main session required')
@@ -53,6 +58,7 @@ export function createPilot(ctx, origin) {
   }
 
   async function activeKey(request, identity, id, signal, rejected = () => null) {
+    transport(request)
     let entry
     try { entry = await request(`/identities/${id}`, { signal, timeout: 15000 }) }
     catch (e) {
@@ -96,6 +102,7 @@ export function createPilot(ctx, origin) {
   }
 
   async function headers(request, agent, target, method, payload, signal, restore) {
+    transport(request)
     need(target.origin === origin, 'wrong origin')
     const post = method === 'POST' && target.pathname === '/messages'
     need(post || (['PUT','DELETE'].includes(method) && target.pathname.startsWith('/notes/')), 'unsupported mutation')
@@ -159,6 +166,7 @@ export function createPilot(ctx, origin) {
   }
   // Host domain logic only. The owner-only Gateway is the sole external entry.
   async function administer(request, agent, input, signal) {
+    transport(request)
     live(agent)
     const [op, arg, fp, ...extra] = input.trim().split(/\s+/)
     const key = bindingKey(profile, origin, agent.id)
@@ -238,5 +246,5 @@ export function createPilot(ctx, origin) {
       }
     }
   }
-  return { live, binding, headers, verifyItem, receiver, identityOperations }
+  return { origin, live, binding, headers, verifyItem, receiver, identityOperations }
 }
