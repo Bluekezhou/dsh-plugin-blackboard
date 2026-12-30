@@ -67,10 +67,10 @@ test('mock host tool execution cannot choose a grant or rebind a signed subscrip
   const events = {}, cleanup = []
   let registry
   Object.assign(ctx, { plugin() {}, on: (event, fn) => { events[event] = fn }, effect: fn => cleanup.push(fn()),
-    skills: { register() {} }, tools: { include: r => { registry = r } } })
+    skills: { registerProvider() {} }, tools: { include: r => { registry = r } } })
   new Blackboard(ctx, { signedPilot: true, url })
   t.after(() => cleanup.reverse().forEach(fn => { if (typeof fn === 'function') fn() }))
-  events['tools/result']({ agent, name: 'skill', arguments: { name: 'blackboard' } }, {})
+  events['tools/result']({ agent, name: 'skill', arguments: { name: 'agent-blackboard' } }, {})
   const run = (name, args) => registry.getAll(agent).find(t => t.name === `blackboard_${name}`).execute(args, { agent, signal: new AbortController().signal })
   await assert.rejects(run('subscribe', { action: 'bind', identity: 'other' }), /override/)
   await assert.rejects(run('post', { identity: 'other', body: 'hello' }), /override/)
@@ -277,12 +277,12 @@ test('domain only: enrollment, independent approval, routing, restart and disabl
   const services = []
   const warnings=[]
   Object.assign(ctx,{logger:{warn:text=>warnings.push(text)},get:key => ({commands,credentials:store})[key], plugin: type => services.push(type),
-    effect:fn => cleanup.push(fn()), on:(key,fn) => { hooks[key]=fn }, skills:{register(){}},tools:{include:r=>{registry=r}}})
+    effect:fn => cleanup.push(fn()), on:(key,fn) => { hooks[key]=fn }, skills:{registerProvider(){}},tools:{include:r=>{registry=r}}})
   const close = () => { for(const fn of cleanup.splice(0).reverse()) if(typeof fn === 'function') fn() }
   t.after(close)
   const start = config => {
     new Blackboard(ctx,{url:anon.url,...config})
-    for(const agent of agents.values()) hooks['tools/result']({agent,name:'skill',arguments:{name:'blackboard'}},{})
+    for(const agent of agents.values()) hooks['tools/result']({agent,name:'skill',arguments:{name:'agent-blackboard'}},{})
   }
   const signal = new AbortController().signal
   // Domain unit tests have no Peer. Never impersonate the Gateway owner.

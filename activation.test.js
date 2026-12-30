@@ -29,21 +29,27 @@ test('tools appear only for successful skill loads, direct invocations and resto
   child.session.header.delegationDepth = 1
   const agents = [a,b,c,child]
   const ctx = { on(key, f) { events[key] = f }, agents: { list: () => agents, get: id => agents.find(a => a.id === id) },
-    skills: { register: skill => assert.equal(skill.name, 'blackboard') }, tools: { include: r => assert.equal(r, registry) } }
+    skills: { registerProvider: create => assert.equal(create().name, 'dsh-blackboard-fallback') }, tools: { include: r => assert.equal(r, registry) } }
   activateOnDemand(ctx, registry, { state: { rows: { sub: { sessionId: 'c' } } } })
   const visible = a => registry.getAll(a).map(t => t.name)
   const load = (agent, name, isError = false) => events['tools/result']({ agent, name: 'skill', arguments: { name } }, { isError })
   assert.deepEqual(visible(a), [])
   assert.deepEqual(visible(c), names)
-  load(a, 'blackboard', true); load(a, 'office')
+  load(a, 'agent-blackboard', true); load(a, 'blackboard', true); load(a, 'office')
   assert.deepEqual(visible(a), [])
-  load(a, 'blackboard')
+  load(a, 'agent-blackboard')
   assert.deepEqual(visible(a), names)
   assert.deepEqual(visible(b), [])
-  events['session/event'](b.session, { type: 'user/message', data: { source: { kind: 'skill-invocation', name: 'blackboard' } } })
+  events['session/event'](b.session, { type: 'user/message', data: { source: { kind: 'skill-invocation', name: 'agent-blackboard', form:'instructions' } } })
   assert.deepEqual(visible(b), names)
   load(child, 'agent-blackboard')
   assert.deepEqual(visible(child), names.slice(1))
+  const old = create('old'), direct = create('direct')
+  agents.push(old,direct)
+  load(old, 'blackboard')
+  events['session/event'](direct.session, {type:'user/message',data:{source:{kind:'skill-invocation',name:'blackboard',form:'instructions'}}})
+  assert.deepEqual(visible(old), names)
+  assert.deepEqual(visible(direct), names)
   const d = create('d', [{name:'blackboard_post'}])
   events['agent/created']({agent:d})
   assert.deepEqual(visible(d), names)
