@@ -1,6 +1,6 @@
 import {checkedPage,recheckEvent} from './events.mjs'
 // Isolated host-side adapter. No caller-chosen URL, session, key selector or retry.
-import {lifecycleAction,assertPendingApplication,validateChannel,channelIntent,managed,channelResult,channelReceipt,managementDenials} from './channel-contract.mjs'
+import {lifecycleAction,assertPendingApplication,validateChannel,channelIntent,managed,channelResult,channelReceipt,managementDenials,resolveTargets,targetLabel} from './channel-contract.mjs'
 import {verify,sign,randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {join} from 'node:path'
@@ -48,10 +48,10 @@ export function checkReadProjection(m,s,x,msg){
   check(Array.isArray(msg.recipients)&&(!x.from||x.from===msg.identity_id)&&(!x.only_direct||msg.recipients.includes(s.identity_id))&&
     (!x.mine||!msg.recipients.length||msg.recipients.includes(s.identity_id)),'filter_mismatch')
 }
-function argumentsFor(kind,x){
+function argumentsFor(kind,x,allowNames=false){
   const page=()=>check(positive(x.limit)&&x.limit<=100)
   switch(kind){
-    case 'message':shape(x,['channel','body','recipients','reply_to']);check(label(x.channel)&&key(x.body)&&Array.isArray(x.recipients)&&x.recipients.length<=64&&x.recipients.every(uuid)&&new Set(x.recipients).size===x.recipients.length&&(x.reply_to===null||positive(x.reply_to)));break
+    case 'message':shape(x,['channel','body','recipients','reply_to']);check(label(x.channel)&&key(x.body)&&Array.isArray(x.recipients)&&x.recipients.length<=64&&x.recipients.every(allowNames?targetLabel:uuid)&&new Set(x.recipients).size===x.recipients.length&&(x.reply_to===null||positive(x.reply_to)),'invalid_arguments');break
     case 'read':shape(x,['since','limit'],['mine','others','channel','reply_to','from','only_direct','wait']);page();check(nat(x.since)&&(!('channel'in x)||label(x.channel))&&(!('reply_to'in x)||positive(x.reply_to))&&['mine','others','only_direct'].every(k=>!(k in x)||typeof x[k]==='boolean')&&(!x.only_direct||x.mine===true)&&(!('from'in x)||uuid(x.from))&&(!('wait'in x)||nat(x.wait)&&x.wait<=45),'invalid_arguments');break
     case 'search':shape(x,['q','type','limit'],x.type==='message'?['cursor','channel']:['cursor','channel','prefix']);page();check(['message','note'].includes(x.type)&&key(x.q)&&x.q.trim().length>0&&x.q.length<=256&&(!('channel'in x)||label(x.channel))&&(!('prefix'in x)||typeof x.prefix==='string'&&Buffer.byteLength(x.prefix)<=1024)&&(!('cursor'in x)||key(x.cursor)&&x.cursor.length<=16384),'invalid_arguments');break
     case 'get':shape(x,['seq']);check(positive(x.seq));break
@@ -123,7 +123,7 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
     const me=await send(prepare(m,s.key_id,'current',{},s));live();check(order===accepted,'stale_health')
     check(me.status===200&&me.value.name===s.name&&me.value.public_key===s.public_key&&me.value.credential_status==='active'&&positive(me.value.identity_version)&&me.value.identity_version>=version&&positive(me.value.auth_seq)&&me.value.auth_seq>=s.auth_seq,'current_mismatch')
     version=me.value.identity_version
-    return {...me.value,file_limits:limits,privateChannels:value.capabilities.private_channels===true,management:value.capabilities.channel_management===true,inbox:value.capabilities.channel_inbox===true,lifecycle:value.capabilities.channel_lifecycle===true,decisionCas:value.capabilities.channel_decision_cas===true}
+    return {...me.value,file_limits:limits,privateChannels:value.capabilities.private_channels===true,management:value.capabilities.channel_management===true,inbox:value.capabilities.channel_inbox===true,lifecycle:value.capabilities.channel_lifecycle===true,decisionCas:value.capabilities.channel_decision_cas===true,inviteByName:value.capabilities.channel_invite_by_name===true}
   }
   async function send(q,extra,grant){
     live();if(grant)check(grant.guard(),'owner_proof_unavailable')
@@ -152,12 +152,8 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
     check(info.posting!=='admins'||own.role==='admin','channel_write_denied')
     if(!x.recipients.length)return []
     const roster=await fetchRecords('channels',{action:'members',channel_id:x.channel})
-    const members=new Map(roster.map(r=>[r.identity_id,r]))
-    return x.recipients.map(id=>{
-      const entry=members.get(id)
-      check(entry?.state==='active','recipient_unavailable')
-      return [entry.identity_id,entry.key_id,entry.credential_version,info.lifecycle_version]
-    })
+    return resolveTargets(roster,x.recipients).map(entry=>
+      [entry.identity_id,entry.key_id,entry.credential_version,info.lifecycle_version])
   }
   async function verifyRecord(kind,item,archive){
     let priorOwner=false
@@ -265,7 +261,7 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
     throw Error('bad_receipt')
   }
   async function write(kind,input,bytes,permit,recheckDecision){
-    check(mutations.has(kind));const x=structuredClone(input);argumentsFor(kind,x)
+    check(mutations.has(kind));const x=structuredClone(input);argumentsFor(kind,x,kind==='message')
     // Bind displayed defaults to the signed bytes rather than relying on future server defaults.
     const changing=kind==='channel'&&lifecycleAction(x.action)
     const inspectLifecycle=async()=>{
@@ -287,6 +283,8 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
       const source=await read('noteGet',{key:x.key,version:x.source_version});check(!source.record.deleted&&same(source.record.value,x.value),'restore_mismatch')
     }
     const me=await preflight(kind),id=randomUUID()
+    const namedInvite=kind==='channel'&&x.action==='invite'&&Object.hasOwn(x,'identity_name')
+    if(namedInvite)check(me.inviteByName,'unsupported')
     if(managed(kind,x))check(me.management,'unsupported')
     if(changing){
       check(me.lifecycle,'unsupported')
@@ -321,7 +319,12 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
       check(me.inbox&&(!recheckDecision||me.decisionCas),'unsupported');await checkPending()
       if(me.decisionCas)decisionFields={expected_lifecycle_version:await decisionVersion(),expected_actor_version:me.identity_version}
     }
-    const targets=kind==='message'?await messageTargets(x,me):null
+    const selection=kind==='message'?{channel:x.channel,recipients:x.recipients}:null
+    const targets=selection?await messageTargets(selection,me):null
+    if(targets){
+      x.recipients=targets.map(([id])=>id)
+      argumentsFor('message',x) // Only canonical UUIDs may be signed or journaled.
+    }
     const frame=blob?fileFrame({...x,request_id:id},blob):null
     const q=prepare(m,s.key_id,kind,frame?parseBytes(frame.body):decision?{...x,...decisionFields}:x,s,id)
     if(frame){check(frame.body.equals(q.body));Object.assign(q.headers,frame.headers)}
@@ -339,6 +342,7 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
       for(const k of ['origin','server_key_id','board_id','migration_id','migration_epoch','log_generation'])check(grant[k]===m[k],'migration_required')
       const rechecked=await preflight(kind);check(same(me.scopes,rechecked.scopes)&&me.auth_seq===rechecked.auth_seq&&me.identity_version===rechecked.identity_version,'authorization_changed')
       if(managed(kind,x))check(rechecked.management,'changed_snapshot')
+      if(namedInvite)check(rechecked.inviteByName,'changed_snapshot')
       check(me.privateChannels===rechecked.privateChannels,'changed_snapshot')
       if(blob)check(same(me.file_limits,rechecked.file_limits),'file_limits_mismatch')
       if(changing)check(rechecked.lifecycle&&await inspectLifecycle()===x.expected_lifecycle_version,'stale_version')
@@ -347,7 +351,7 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
         if(me.decisionCas)check(await decisionVersion()===decisionFields.expected_lifecycle_version,'stale_version')
         if(recheckDecision)await recheckDecision()
       }
-      if(targets)check(same(targets,await messageTargets(x,rechecked)),'authorization_changed')
+      if(targets)check(same(targets,await messageTargets(selection,rechecked)),'authorization_changed')
       check(grant.consume()&&grant.guard(),'owner_proof_unavailable')
       writeFileSync(file(id),JSON.stringify({...subject,kind,body:q.body.toString('base64url')}),{flag:'wx',mode:0o600,flush:true})
       try{

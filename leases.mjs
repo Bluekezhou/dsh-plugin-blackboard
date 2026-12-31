@@ -7,6 +7,7 @@ import {subscription} from './subscription.mjs'
 import {inboxDelivery} from './inbox.mjs'
 import {background} from './background.mjs'
 import {check,sha,uuid} from './wire.mjs'
+import {targetLabel} from './channel-contract.mjs'
 
 const key=(scope,channel,broadcast)=>JSON.stringify([scope,channel,broadcast])
 const clock=()=>performance.now()
@@ -82,10 +83,11 @@ export function leases(ctx,{trusted,dir,lifetime,accounts}){
     const e=permits.get(id);check(e&&e.scope===b.scope,'permit_not_found');e.cancel('revoked');return {state:'revoked'}
   }
   async function permit(b,local,api,policy){
-    check(Array.isArray(policy.recipients)&&policy.recipients.length>=1&&policy.recipients.length<=10&&policy.recipients.every(uuid),'invalid_arguments')
+    check(Array.isArray(policy.recipients)&&policy.recipients.length>=1&&policy.recipients.length<=10&&policy.recipients.every(targetLabel),'invalid_arguments')
     check(!permitList(b).some(p=>p.channel===policy.channel),'already_started')
     const inspect=()=>api.permitSnapshot(policy.channel,policy.recipients),snapshot=await inspect()
-    return review(b,local,policy,snapshot.identity_version,snapshot,inspect,(e,grant)=>{
+    const bound={...policy,recipients:snapshot.targets.map(([id])=>id)}
+    return review(b,local,bound,snapshot.identity_version,snapshot,inspect,(e,grant)=>{
       e.id=grant.request_id;e.snapshot=snapshot
       e.token=delegateMessages(grant,e.host,e.live)
       permits.set(e.id,e);e.signal.addEventListener('abort',()=>permits.delete(e.id),{once:true})

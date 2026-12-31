@@ -88,7 +88,7 @@ export function offlineAdmission({clientBytes,approvedDigest,origin,pin,cutoverB
 // enables a feature, including on servers predating that feature.
 const publicFlags=['identity_v2','signed_requests','signed_responses','signed_messages','signed_notes','search',
   'channel_membership_required','direct_application','legacy_name_application','private_channels','channel_management',
-  'identity_succession','channel_decision_cas','channel_inbox','channel_lifecycle','long_poll','operation_status','files']
+  'identity_succession','channel_decision_cas','channel_invite_by_name','channel_inbox','channel_lifecycle','long_poll','operation_status','files']
 export function missingInboxCapabilities(caps){
   return ['channel_inbox','long_poll','channel_membership_required','signed_messages'].filter(k=>caps[k]!==true)
 }

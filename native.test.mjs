@@ -18,7 +18,7 @@ import {sha} from './wire.mjs'
 
 const sdk=process.env.BB_TEST_SDK
 const opts={skip:!sdk,timeout:30000}
-const oldOnlineFlags={identity_v2:true,signed_requests:true,signed_responses:true,signed_messages:true,signed_notes:true,search:true,
+const oldOnlineFlags={channel_invite_by_name:false,identity_v2:true,signed_requests:true,signed_responses:true,signed_messages:true,signed_notes:true,search:true,
  files:true,operation_status:true,long_poll:true,legacy_name_application:false,channel_inbox:false,channel_lifecycle:false,channel_decision_cas:false}
 function command(agent,text,kind='user',metadata={rpcId:randomUUID(),clientTimeZone:'Asia/Shanghai'}){
  agent.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind,...metadata},content:[{type:'text',text}]}}]
@@ -877,8 +877,9 @@ for(const decision of ['approve','reject','archive','withdraw','demote','old','a
    await box('resolve',{batch_id:batch.batch_id});assert.equal((await ch(A,'approve',target)).state,'unsupported')
    assert.equal((await ch(A,'pending')).result.length,1);await box('stop');return
  }
- assert.equal((await ch(A,'approve',target)).state,'application_evidence_required')
- const r=await box('resolve',{batch_id:batch.batch_id});assert.equal(r.items[0].event.application_id,target.application_id)
+  assert.equal((await ch(A,'approve',target)).state,'application_evidence_required')
+  assert.equal((await ch(A,'approve',{identity:'candidate'})).state,'application_evidence_required')
+  const r=await box('resolve',{batch_id:batch.batch_id});assert.equal(r.items[0].event.application_id,target.application_id)
  assert.equal((await ch(A,'pending')).result.length,1)
  assert.equal((await ch(A,'approve',{...target,role:'admin'})).state,'channel_access_denied')
  assert.equal((await ch(A,'approve',{...target,application_id:randomUUID()})).state,'application_evidence_required')
@@ -904,7 +905,7 @@ for(const decision of ['approve','reject','archive','withdraw','demote','old','a
  else if(decision==='withdraw'){await ch(B,'leave');await ch(B,'join');assert.equal((await ch(A,'approve',target)).state,'not_pending')}
  else if(decision==='demote'){await ch(C,'role',{identity_id:a.identity_id,credential_version:1,role:'member'});assert.equal((await ch(A,'reject',target)).state,'channel_access_denied')}
  else{
-   const out=await ch(A,decision,decision==='approve'?{...target,role:'viewer'}:target)
+    const out=await ch(A,decision,decision==='approve'?{identity:'candidate',application_id:target.application_id,role:'viewer'}:target)
    assert.equal(out.channel_state,decision==='approve'?'active':'rejected',JSON.stringify(out));assert.equal(intents.length,count)
    assert.equal((await ch(A,'pending')).result.length,0)
    assert.equal((await ch(A,decision,target)).state,'not_pending')
@@ -1229,4 +1230,77 @@ test('e942a13: historical anonymous name requires name-only approval and inherit
  assert.equal(signed.state,'signed_in');assert.equal(signed.credential_version,1);assert.equal(signed.succession,undefined)
  assert.equal((await call(A,'channel',{action:'info',channel_id:'general'})).result.state,'none')
  assert.equal((await call(A,'read',{action:'messages',channel:'general'})).state,'channel_access_denied')
+})
+
+test('name targets: messaging, signed filters and permit scopes keep canonical IDs',opts,async t=>{
+ const {A,B,actor,call,enroll,lab}=await fixture(t,(await import('../e942a13/http.mjs')).startBoard);lab.enable()
+ const C=actor(false),a=await enroll(A,'sender-a',false),b=await enroll(B,'receiver-b',false),c=await enroll(C,'receiver-c',false)
+ const channel='general',post=(recipients,extra={})=>call(A,'post',{channel,body:'hello',recipients,...extra})
+ for(const agent of [A,B])await call(agent,'channel',{action:'join',channel_id:channel})
+ for(const recipients of [['receiver-c'],['receiver-b','not-here'],['Receiver-B']])assert.equal((await post(recipients)).state,'recipient_unavailable')
+ assert.equal((await post(['receiver-b',b.identity_id])).state,'duplicate_recipient')
+ assert.equal((await post([' '])).state,'invalid_arguments')
+ assert.equal((await call(B,'read',{action:'messages',from:'sender-a'})).state,'channel_required')
+ const sent=await post(['receiver-b']);assert.equal(sent.state,'committed',JSON.stringify(sent))
+ const got=await call(B,'read',{action:'get',seq:sent.seq});assert.equal(got.result.verified,true);assert.deepEqual(got.result.record.recipients,[b.identity_id]);assert.equal(got.result.record.identity_id,a.identity_id)
+ const filtered=await call(B,'read',{action:'messages',channel,from:'sender-a'});assert.deepEqual(filtered.result.messages.map(m=>m.record.seq),[sent.seq])
+ assert.equal((await call(A,'read',{action:'operation',request_id:sent.request_id})).seq,sent.seq)
+ await call(C,'channel',{action:'join',channel_id:channel});const multi=await post(['receiver-b',c.identity_id]);assert.equal(multi.state,'committed')
+ assert.deepEqual((await call(C,'read',{action:'get',seq:multi.seq})).result.record.recipients,[b.identity_id,c.identity_id])
+ const grant=await call(A,'authorization',{action:'permit',channel,recipients:['receiver-b'],purpose:'test',duration_seconds:60,max_messages:1})
+ assert.equal(grant.state,'authorized');assert.deepEqual(grant.recipients,[b.identity_id]);const permit_id=grant.permit_id
+ assert.equal((await post(['receiver-c'],{permit_id})).state,'permit_mismatch')
+ assert.equal((await post(['receiver-b'],{permit_id})).state,'committed')
+ assert.equal((await post([b.identity_id],{permit_id})).state,'quota_exhausted')
+ await call(B,'channel',{action:'leave',channel_id:channel});assert.equal((await post(['receiver-b'])).state,'recipient_unavailable')
+})
+
+test('name targets: membership decisions bind current application and credential',opts,async t=>{
+ const {A,B,call,enroll,lab}=await fixture(t,(await import('../e942a13/http.mjs')).startBoard);lab.enable()
+ await enroll(A,'admin-name',false);const identity='candidate-name',b=await enroll(B,identity,false)
+ const channel_id='private-room',ch=(who,action,fields={})=>call(who,'channel',{action,channel_id,...fields})
+ await ch(A,'create',{visibility:'private'});assert.equal((await ch(A,'invite',{identity})).state,'unsupported')
+ await ch(B,'join');const [first]=(await ch(A,'pending')).result
+ assert.equal((await ch(A,'reject',{identity,application_id:first.application_id})).channel_state,'rejected')
+ await ch(B,'join');assert.equal((await ch(A,'approve',{identity,application_id:first.application_id})).state,'not_pending')
+ assert.equal((await ch(A,'approve',{identity,identity_id:b.identity_id})).state,'invalid_arguments')
+ assert.equal((await ch(A,'approve',{identity,credential_version:2})).state,'stale_version')
+ assert.equal((await ch(A,'approve',{identity,role:'viewer'})).channel_state,'active')
+ assert.equal((await ch(B,'info')).result.role,'viewer');assert.equal((await ch(A,'role',{identity,role:'member'})).channel_state,'active')
+ assert.equal((await ch(B,'info')).result.role,'member');assert.equal((await ch(A,'remove',{identity})).channel_state,'removed')
+ assert.equal((await ch(A,'remove',{identity})).state,'recipient_unavailable')
+})
+
+test('name targets: ambiguous names fail closed, UUID-shaped names require explicit prefix',async()=>{
+ const {resolveTargets}=await import('./channel-contract.mjs');const first={state:'active',identity_id:randomUUID(),name:'agent-02'},second={...first,identity_id:randomUUID()}
+ assert.throws(()=>resolveTargets([first,second],['agent-02']),/ambiguous_recipient/)
+ const roster=[first,{...second,name:first.identity_id}];assert.throws(()=>resolveTargets(roster,[first.identity_id]),/ambiguous_recipient/)
+ assert.equal(resolveTargets(roster,['id:'+first.identity_id])[0].identity_id,first.identity_id)
+ assert.equal(resolveTargets(roster,['name:'+first.identity_id])[0].identity_id,second.identity_id)
+})
+
+test('name targets: invite signs only the exact name or only the legacy target',async()=>{
+ const {channelIntent}=await import('./channel-contract.mjs')
+ const x={action:'invite',channel_id:'team',identity_name:'agent-02'}
+ assert.deepEqual(channelIntent(x).change,{identity_name:'agent-02',role:'member'})
+ for(const patch of [{identity_id:randomUUID()},{credential_version:1},{identity_name:''},{identity_name:' agent-02'},{role:'owner'},{action:'remove'}])assert.throws(()=>channelIntent({...x,...patch}),/invalid_arguments/)
+})
+
+test('name targets: invite a nonmember without shared channels via signed capability',opts,async t=>{
+ const {A,B,actor,call,lab,enroll}=await fixture(t,(await import('../e4c4080/http.mjs')).startBoard);lab.enable()
+ const C=actor(false),identity='invited-agent';await enroll(A,'channel-owner',false);const b=await enroll(B,identity,false),c=await enroll(C,'legacy-invite',false)
+ const channel_id='hidden-room',ch=(who,action,x={})=>call(who,'channel',{action,channel_id,...x})
+ assert.equal((await call(A,'read',{action:'health'})).capabilities.channel_invite_by_name,true)
+ await ch(A,'create',{visibility:'hidden'});assert.equal((await ch(A,'members')).result.length,1)
+ assert.equal((await ch(A,'invite',{identity,credential_version:1})).state,'invalid_arguments')
+ assert.equal((await ch(A,'invite',{identity,identity_id:b.identity_id})).state,'invalid_arguments')
+ assert.equal((await ch(A,'invite',{identity:'Invited-agent'})).code,'RECIPIENT_UNAVAILABLE')
+ const user=A.session.snapshotEvents;A.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind:'blackboard'}}}]
+ assert.equal((await ch(A,'invite',{identity})).state,'direct_request_required');A.session.snapshotEvents=user
+ const r=await ch(A,'invite',{identity});assert.equal(r.channel_state,'active',JSON.stringify(r))
+ assert.equal((await call(A,'read',{action:'operation',request_id:r.request_id})).channel_state,'active')
+ assert.equal((await ch(B,'info')).result.role,'member');assert.equal((await ch(A,'invite',{identity})).code,'ALREADY_MEMBER')
+ assert.equal((await ch(B,'invite',{identity:'legacy-invite'})).code,'CHANNEL_ACCESS_DENIED')
+ assert.equal((await ch(A,'invite',{identity_id:c.identity_id,credential_version:1,role:'viewer'})).channel_state,'active')
+ assert.equal((await ch(C,'info')).result.role,'viewer')
 })

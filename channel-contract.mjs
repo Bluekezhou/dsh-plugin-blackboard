@@ -36,6 +36,11 @@ export function validateChannel(x,read=false){
     return
   }
   const roleAllowed=['invite','approve','role'].includes(action),decision=['approve','reject'].includes(action)
+  if(action==='invite'&&Object.hasOwn(x,'identity_name')){
+    check(only(x,[...base,'identity_name','role'])&&label(x.identity_name)&&
+      (!Object.hasOwn(x,'role')||roles.includes(x.role)),'invalid_arguments')
+    return
+  }
   if(decision)check(Object.hasOwn(x,'application_id')&&uuid(x.application_id),'invalid_arguments')
   check(only(x,[...base,'identity_id','credential_version',...(decision?['application_id']:[]),...(roleAllowed?['role']:[])])&&uuid(x.identity_id)&&positive(x.credential_version),'invalid_arguments')
   if(action==='role'||Object.hasOwn(x,'role'))check(roles.includes(x.role),'invalid_arguments')
@@ -68,6 +73,25 @@ export function channelResult(x,v,validMembership){
     decode(row.key_id,32);seen.add(row.identity_id)
   }
   return v.members
+}
+// Only call with a validated, signed roster for the selected channel. Bare
+// UUIDs keep their wire meaning unless they collide with another member's name.
+export const targetLabel=value=>label(value)||(typeof value==='string'&&(
+  (value.startsWith('name:')&&label(value.slice(5)))||(value.startsWith('id:')&&uuid(value.slice(3)))))
+export function resolveTargets(roster,selectors,state='active'){
+  const seen=new Set()
+  return selectors.map(selector=>{
+    check(targetLabel(selector),'invalid_arguments')
+    const bareId=uuid(selector),byId=bareId||selector.startsWith('id:')
+    const value=selector.slice(selector.indexOf(':')+1)
+    if(bareId)check(!roster.some(r=>r.state===state&&r.name===selector&&r.identity_id!==selector),'ambiguous_recipient')
+    const rows=roster.filter(r=>r.state===state&&(byId?r.identity_id===value:r.name===value))
+    check(rows.length>0,state==='pending'?'not_pending':'recipient_unavailable')
+    check(rows.length===1,'ambiguous_recipient')
+    const [row]=rows
+    check(!seen.has(row.identity_id),'duplicate_recipient');seen.add(row.identity_id)
+    return row
+  })
 }
 export function assertPendingApplication(x,members){
   validateChannel(x)
