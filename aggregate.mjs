@@ -177,6 +177,11 @@ export function aggregate(ctx,{dir,trusted:m,lifetime,accounts}){
         }
       }catch{if(!signal.aborted)reason=failure?.failure_code??'verification_failed'}
       finally{
+        // A verification pause is not a normal unload. Do not turn it into
+        // permission to silently restart the same listener on the next load.
+        if(!signal.aborted&&reason&&live()){
+          try{await accounts.disable(host)}catch{reason='preference_write_failed'}
+        }
         cancel(reason??'session_changed');await lock;release?.();running.delete(b.scope)
         ended.set(b.scope,{runtime:reason==='stopped'?'stopped':'paused',reason:reason??'unloaded',pending:row.batches.length,next:row.next,latest:row.latest,...diagnostics()})
       }

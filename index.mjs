@@ -71,6 +71,7 @@ export function apply(ctx,config){
     if(ctx.tools.getAll(agent).some(t=>names.includes(t.name)))throw Error('Conflicting blackboard tools; never run two providers')
     registry.set(agent,names)
     enabled.add(agent)
+    void dispatch.restore(agent)
   }
   ctx.on('tools/result',(exec,res)=>{if(exec.agent&&exec.name==='skill'&&exec.arguments?.name==='agent-blackboard'&&!res.isError)add(exec.agent)},{global:true})
   ctx.on('session/event',(session,event)=>{

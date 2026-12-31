@@ -7,7 +7,7 @@ import {scopeInfo,isScopeGrant} from './scope.mjs'
 import {preflight,batchBoundary,missingInboxCapabilities} from './admission.mjs'
 import {inboxPlan} from './aggregate.mjs'
 import {identityClient} from './client.mjs'
-import {activate,activeBinding,checkMigrationSnapshot} from './activation.mjs'
+import {activate,activeBinding,checkMigrationSnapshot,loginChoice,checkChoice,restoreActivation} from './activation.mjs'
 import {onlineClient} from './online.mjs'
 import {isDeepStrictEqual as same} from 'node:util'
 import {verifyMigration,selectMapping} from './migration.mjs'
@@ -47,6 +47,7 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
     const signal=AbortSignal.any([binding.signal,lifetime])
     const stamp=sha(JSON.stringify(['account-v2',scope,...trust.map(k=>m[k]),m.cutover_sha256]))
     const key=credentialKey(pkg,'v2-'+sha(scope,'hex'))
+    const preference=credentialKey(pkg,'resume-'+sha(scope,'hex'))
     const oldKey=credentialKey(pkg,'pilot-'+sha(JSON.stringify([profile,m.origin,sessionId]),'hex'))
     const store=ctx.credentials??ctx.get('credentials')
     check(store&&typeof store.readRecord==='function','unavailable')
@@ -83,7 +84,7 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
       const verified=review?.session===session&&review.stamp===stamp&&review.keyId===old.payload?.keyId&&performance.now()<review.until
       if(action==='migration'||action==='activate')reviewed.delete(agent)
       const pendingReview=action==='status'&&verified&&!confirmed()
-      check(legacyProvider&&(action==='migration'||(action==='activate'&&verified)||pendingReview||confirmed()),'migration_required')
+      check(legacyProvider&&(action==='restore'||action==='migration'||(action==='activate'&&verified)||pendingReview||confirmed()),'migration_required')
       const r=old.payload
       check(old.kind==='grant'&&r?.approved===true&&(r.disabled===undefined||r.disabled===false)&&r.profile===profile&&
         r.sessionId===sessionId&&r.origin===m.origin&&r.serverKeyId===m.server_key_id&&typeof r.privatePem==='string'&&
@@ -145,7 +146,7 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
         return outcome('prepared',{origin:m.origin,name,key_id})
       }finally{grant?.finish()}
     }
-    return {scope,agent,session,stamp,guard,signal,load,prepare,confirmed}
+    return {scope,agent,session,stamp,guard,signal,load,prepare,confirmed,store,preference}
   }
   async function run(binding,args,precise){
     const {action='status',identity,channel_inbox,wait_seconds,...extra}=args
@@ -251,7 +252,58 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
     const value=active.get(binding.scope),info=scopeInfo(binding)
     return !!value&&value.local===local&&info?.agent===value.agent&&info.session===value.session&&binding.guard()
   }
-  return Object.freeze({login,session,stillActive})
+  function forget(binding){
+    const b=begin(binding)
+    active.delete(b.scope);reviewed.delete(b.agent)
+  }
+  async function remember(binding,listen){
+    const b=begin(binding),{local,privateKey}=await session(binding);b.guard()
+    const payload=loginChoice(local,b.stamp,privateKey,listen)
+    await b.store.modifyRecord(b.preference,async()=>{
+      b.guard();check(b.confirmed()===local,'binding_changed')
+      return {kind:'grant',payload}
+    });b.guard()
+    return {local,privateKey}
+  }
+  async function disable(binding,logout=false){
+    const b=begin(binding)
+    if(logout)forget(binding)
+    await b.store.modifyRecord(b.preference,async old=>{
+      b.guard()
+      if(!old)return undefined
+      if(logout)return {kind:'grant',payload:{disabled:true}}
+      if(!old.payload?.listen)return undefined
+      const {listen,...payload}=old.payload
+      return {kind:'grant',payload}
+    });b.guard()
+  }
+  async function restore(binding,healthCheck){
+    const b=begin(binding);b.guard()
+    const saved=await b.store.readRecord(b.preference);b.guard()
+    if(!saved||saved.payload?.disabled===true||b.confirmed())return null
+    check(saved.kind==='grant','ineligible')
+    const record=await b.load('restore');b.guard()
+    check(record&&!record.preflight,'binding_changed')
+    const choice=saved.payload
+    checkChoice(choice,b.stamp,binding,record)
+    const health=await healthCheck();b.guard();check(health.mode==='ready','frozen')
+    let inbox
+    if(choice.listen&&missingInboxCapabilities(health.capabilities).length===0){
+      inbox=inboxPlan(dir,m,b.scope,choice.row,record.public_key,health.inbox_latest)
+      // Lost progress cannot be treated as a new first login.
+      check(inbox.inbox_resume,'invalid_checkpoint')
+    }
+    const checkCurrent=async()=>{
+      const fresh=await b.load('restore');b.guard()
+      check(fresh?.key_id===record.key_id&&fresh.public_key===record.public_key&&fresh.name===record.name&&fresh.legacy===record.legacy,'binding_changed')
+      check(same(saved,await b.store.readRecord(b.preference)),'changed_snapshot');b.guard()
+    }
+    const local=await restoreActivation({binding,trusted:m,record,choice,stamp:b.stamp,inbox,checkCurrent});b.guard()
+    check(!b.confirmed(),'binding_changed')
+    active.set(b.scope,{session:b.session,agent:b.agent,stamp:b.stamp,local,revision:local.identity_version,audit:local.auth_seq})
+    return {local,privateKey:record.privateKey}
+  }
+  return Object.freeze({login,session,stillActive,remember,disable,forget,restore})
 }
 
 // Only the status query is repeatable. A deadline never cancels a server application.

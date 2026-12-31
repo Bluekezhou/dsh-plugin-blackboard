@@ -105,10 +105,10 @@ test('native 205: real temporary credentials, no owner bypass, isolated new acco
  assert.deepEqual(intents,[]);lab.enable()
  B.session.snapshotEvents=()=>[];assert.equal((await login(B,{action:'prepare',identity:'blocked'},denied)).state,'direct_request_required');B.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind:'user'}}}]
  assert.equal((await login(B,{})).state,'unconfigured');assert.ok(accesses.every(([op,k])=>op==='read'&&k.includes('/v2-')))
- const b=await enroll(B,'seeded-test');assert.ok(accesses.every(([,k])=>k.includes('/v2-')))
+ const b=await enroll(B,'seeded-test');assert.ok(accesses.every(([,k])=>k.includes('/v2-')||k.includes('/resume-')))
  assert.equal((await login(A,{})).state,'unconfigured')
  const a=await enroll(A,'ordinary-test');assert.notEqual(a.key_id,b.key_id);assert.notEqual(a.identity_id,b.identity_id)
- assert.equal(new Set(accesses.filter(([op])=>op==='modify').map(([,k])=>k)).size,2)
+ assert.equal(new Set(accesses.filter(([op,k])=>op==='modify'&&!k.includes('/resume-')).map(([,k])=>k)).size,2)
  assert.ok(!Object.hasOwn(definitions,'blackboard_peer'))
  for(const who of [A,B])assert.equal((await call(who,'channel',{action:'join',channel_id:'general'})).state,'active')
  assert.equal((await call(A,'read',{action:'messages'})).result.next,2)
@@ -198,7 +198,7 @@ test('native 205: pinned same-key evidence stays local and requires fresh consen
  const active=await check(d,'signed_in','activate');assert.equal(active.key_id,key_id);assert.deepEqual(intents,[])
  assert.ok(Array.isArray((await call(A,'channel',{action:'list'},d)).result))
  await check(build(),'migration_required','status');assert.deepEqual(await ctx.credentials.readRecord(slot),old)
- assert.equal(accesses.filter(([op])=>op==='modify').length,1)
+ assert.equal(accesses.filter(([op,k])=>op==='modify'&&!k.includes('/resume-')).length,1)
   const q=build(proof,null);await check(q,'local_confirmation_required');await check(q,'signed_in','activate')
   const interrupted=build(proof,null);await check(interrupted,'local_confirmation_required')
   duringMigration(ctx,slot,()=>ctx.credentials.modifyRecord(slot,async()=>({kind:'grant',payload:{...payload,disabled:true}})))
@@ -889,8 +889,9 @@ for(const decision of ['approve','reject','archive','withdraw','demote','old','a
    assert.equal((await ch(A,'pending')).result[0].application_id,target.application_id)
    assert.deepEqual((await box('status')).batches,[])
    if(decision==='mixed'||decision==='restart'){
-     const wake=A.session.snapshotEvents;await box('stop')
-     A.session.snapshotEvents=()=>['user','runtime-context'].map(kind=>({type:'user/message',data:{source:{kind}}}))
+      const wake=A.session.snapshotEvents;assert.equal((await box('stop')).state,'direct_request_required')
+      A.session.snapshotEvents=()=>['user','runtime-context'].map(kind=>({type:'user/message',data:{source:{kind}}}))
+      assert.equal((await box('stop')).runtime,'stopped')
      if(decision==='restart'){
        assert.equal((await login(A,{action:'activate',channel_inbox:true})).state,'signed_in');A.session.snapshotEvents=wake
        assert.equal((await ch(A,'approve',target)).state,'application_evidence_required');await box('stop');return
@@ -933,7 +934,7 @@ for(const decision of ['approve','reject','timeout'])test('one-call login: '+dec
    await decide('approve');assert.equal((await login(A,args,denied)).state,'signed_in')
  }else if(decision==='approve'){assert.equal(r.state,'signed_in');assert.equal(r.key_id,row.key_id)}
  else assert.equal(r.state,'rejected')
- assert.equal(accesses.filter(([op])=>op==='modify').length,1)
+ assert.equal(accesses.filter(([op,k])=>op==='modify'&&!k.includes('/resume-')).length,1)
  assert.equal((await pending()).pending.length,0)
 })
 
@@ -1036,7 +1037,7 @@ test('only login accepts integer seconds',opts,async t=>{
  const {A,lab,login,accesses}=await fixture(t,(await import('../fixed-cas/http.mjs')).startBoard);lab.enable()
  for(const wait_seconds of [-1,0.25,601,'120',null])assert.equal((await login(A,{action:'login',identity:'bad',wait_seconds})).state,'invalid_arguments')
  for(const action of ['prepare','submit','activate','status','migration','succession'])assert.equal((await login(A,{action,wait_seconds:0})).state,'invalid_arguments')
- assert.equal(accesses.filter(([op])=>op==='modify').length,0)
+ assert.equal(accesses.filter(([op,k])=>op==='modify'&&!k.includes('/resume-')).length,0)
 })
 
 test('inbox origin: direct start and resume without prompts, no wake or mixed peer authorization',opts,async t=>{
@@ -1090,7 +1091,7 @@ test('inbox diagnostics: fixed codes, no raw text and bounded network or signed 
 })
 
 test('inbox diagnostics: failed checkpoint does not advance or dispatch',opts,async t=>{
- const {A,B,lab,call,enroll,login,ctx}=await fixture(t,(await import('../fixed-cas/http.mjs')).startBoard);lab.enable()
+ const {A,B,lab,call,enroll,login,ctx,fresh}=await fixture(t,(await import('../fixed-cas/http.mjs')).startBoard);lab.enable()
  const a=await enroll(A,'checkpoint',false);await enroll(B,'checkpoint-sender',false)
  for(const who of [A,B])await call(who,'channel',{action:'join',channel_id:'general'})
  const start=await login(A,{action:'login'});const before=start.inbox.next
@@ -1101,6 +1102,7 @@ test('inbox diagnostics: failed checkpoint does not advance or dispatch',opts,as
  do{await delay(25);s=await call(A,'inbox',{action:'status'})}while(s.runtime!=='paused'&&performance.now()<end)
  assert.equal(s.runtime,'paused');assert.equal(s.failure_stage,'checkpoint');assert.equal(s.failure_code,'checkpoint_failed');assert.ok(Date.parse(s.failed_at));assert.equal(s.last_success_cursor,null)
  assert.equal(s.next,before);assert.equal(s.pending,0);assert.deepEqual(readFileSync(path),saved);assert.deepEqual(A.inbox.nextStep,[]);assert.doesNotMatch(JSON.stringify(s),/private|inbox-|EEXIST|\.new/)
+ const cold=fresh(false);await cold.restore(A);assert.equal((await call(A,'inbox',{action:'status'},cold)).runtime,'stopped')
 })
 
 test('name collision: signed decline then explicit separate request only; no legacy or tampered escalation',opts,async t=>{
@@ -1120,7 +1122,7 @@ test('name collision: signed decline then explicit separate request only; no leg
  }
  writeFileSync(file,orig);assert.equal((await login(C,{action:'submit'},denied)).state,'query_original_only')
  const res=await tryIt();assert.equal(res.state,'pending',JSON.stringify(res));assert.equal(res.key_id,first.key_id);assert.notEqual(res.subject_request_id,first.subject_request_id);assert.equal((await pending()).length,1)
- assert.equal((await tryIt()).state,'query_original_only');assert.equal((await pending()).length,1);assert.equal(accesses.filter(([op])=>op==='modify').length,2)
+ assert.equal((await tryIt()).state,'query_original_only');assert.equal((await pending()).length,1);assert.equal(accesses.filter(([op,k])=>op==='modify'&&!k.includes('/resume-')).length,2)
  command(C,'启用接替黑板身份 '+identity);assert.equal((await login(C,{action:'activate'},denied)).state,'pending')
  await lab.admin('requests/decide',{kind:'succession',inherit_files:false,subject_request_id:res.subject_request_id,subject_request_digest:res.subject_request_digest,expected_request_version:1,decision:'approve',approved_scopes:[]})
  command(C,'启用接替黑板身份 '+identity,'session-link');assert.equal((await login(C,{action:'activate'},denied)).state,'direct_request_required')
@@ -1303,4 +1305,92 @@ test('name targets: invite a nonmember without shared channels via signed capabi
  assert.equal((await ch(B,'invite',{identity:'legacy-invite'})).code,'CHANNEL_ACCESS_DENIED')
  assert.equal((await ch(A,'invite',{identity_id:c.identity_id,credential_version:1,role:'viewer'})).channel_state,'active')
  assert.equal((await ch(C,'info')).result.role,'viewer')
+})
+
+test('persistence: real credential provider, reload, catch-up, stop, offline logout and isolation',opts,async t=>{
+ const {A,B,actor,ctx,admission,call,login,enroll,lab,accesses}=await fixture(t,(await import('../e942a13/http.mjs')).startBoard);lab.enable()
+ const a=await enroll(A,'persist-owner',false);await enroll(B,'persist-writer',false)
+ for(const who of [A,B])await call(who,'channel',{action:'join',channel_id:'general'})
+ let ctrl,run,wakes=0;A.steer=m=>{wakes++;A.inject(m)}
+ const reload=async()=>{
+   ctrl?.abort();ctrl=new AbortController();t.after(()=>ctrl.abort());run=createNative(ctx,{admission,lifetime:ctrl.signal})
+   await Promise.all([run.restore(A),run.restore(A)])
+ }
+ const box=action=>call(A,'inbox',{action},run),status=()=>login(A,{action:'status'},run)
+ await reload();assert.equal((await status()).state,'signed_in');assert.equal((await box('status')).runtime,'stopped')
+ const first=await login(A,{action:'login'},run);assert.equal(first.inbox.runtime,'starting');ctrl.abort()
+ assert.equal((await call(B,'post',{channel:'general',body:'offline',recipients:[a.identity_id]})).state,'committed')
+ await reload();const end=performance.now()+3000;while(!wakes&&performance.now()<end)await delay(20)
+ assert.equal(wakes,1);const s=await box('status');assert.equal(s.batches.length,1);assert.ok(s.next>first.inbox.next)
+ const key=accesses.find(([,k])=>k.includes('/resume-'))[1],saved=await ctx.credentials.readRecord(key)
+ assert.doesNotMatch(JSON.stringify(saved),/secret|privateKey|scopes|offline|permit_id/)
+ const fork=actor(true);await run.restore(fork);assert.equal((await login(fork,{action:'status'},run)).state,'unconfigured')
+ const prior=A.session.snapshotEvents;command(A,'logout','blackboard');assert.equal((await login(A,{action:'logout'},run)).state,'direct_request_required');A.session.snapshotEvents=prior
+ assert.equal((await box('stop')).runtime,'stopped');await reload();assert.equal((await status()).state,'signed_in');assert.equal((await box('status')).runtime,'stopped')
+ assert.equal((await login(A,{action:'logout'},run)).state,'signed_out');await reload();assert.equal((await status()).signedIn,false)
+ assert.equal((await login(A,{action:'login',channel_inbox:false},run)).key_id,a.key_id);assert.equal((await box('status')).runtime,'stopped');assert.equal(wakes,1)
+})
+
+test('persistence: invalid preference and server revocation never activate',opts,async t=>{
+ const {A,ctx,accesses,fresh,login,lab,enroll}=await fixture(t);lab.enable();const a=await enroll(A,'persist-revoke',false)
+ const key=accesses.find(([,k])=>k.includes('/resume-'))[1],saved=await ctx.credentials.readRecord(key)
+ const restore=async()=>{const r=fresh(false);await r.restore(A);return login(A,{action:'status'},r)}
+ await ctx.credentials.modifyRecord(key,async()=>({...saved,payload:{...saved.payload,listen:saved.payload.login}}));assert.equal((await restore()).signedIn,false)
+ await ctx.credentials.modifyRecord(key,async()=>saved);assert.equal((await restore()).signedIn,true)
+ await lab.admin('credentials/revoke',{identity_id:a.identity_id,expected_identity_version:a.identity_version,expected_key_id:a.key_id,expected_credential_version:a.credential_version})
+ assert.equal((await restore()).signedIn,false)
+})
+
+test('persistence: verified migration rechecks live mapping without a new owner action',opts,async t=>{
+ const {A,build,login,check,call,ctx,slot,old}=await migrationActor(t,(await import('../e942a13/http.mjs')).startBoard)
+ const d=build();await check(d,'local_confirmation_required');const a=await check(d,'signed_in','activate')
+ await call(A,'channel',{action:'join',channel_id:'general'},d)
+ const cold=build();await cold.restore(A);const r=await login(A,{action:'status'},cold);assert.equal(r.state,'signed_in',JSON.stringify(r));assert.equal(r.key_id,a.key_id);assert.ok(r.identity_version>a.identity_version)
+ assert.deepEqual(await ctx.credentials.readRecord(slot),old)
+ await login(A,{action:'logout'},cold);const again=build();await again.restore(A);await check(again,'migration_required','status')
+})
+
+test('persistence: no implicit upgrade or grant replay, logout cancels recovery',opts,async t=>{
+ const {A,ctx,auth,permit,login,call,fresh,accesses}=await members(t)
+ assert.equal((await auth('permit',permit)).state,'authorized')
+ const cold=fresh(false);await cold.restore(A);assert.equal((await login(A,{},cold)).signedIn,true)
+ assert.deepEqual((await call(A,'authorization',{action:'list'},cold)).permits,[])
+ const key=accesses.find(([,k])=>k.includes('/resume-'))[1],original=ctx.credentials.readRecord
+ ctx.credentials.readRecord=async k=>k===key?undefined:original(k)
+ const old=fresh(false);await old.restore(A);assert.equal((await login(A,{},old)).signedIn,false)
+ const gate=Promise.withResolvers(),entered=Promise.withResolvers()
+ ctx.credentials.readRecord=async k=>{const result=await original(k);if(k===key){entered.resolve();await gate.promise}return result}
+ const racing=fresh(false),restoring=racing.restore(A);await entered.promise
+ const logout=login(A,{action:'logout'},racing);gate.resolve();await restoring;assert.equal((await logout).state,'signed_out')
+ ctx.credentials.readRecord=original;const next=fresh(false);await next.restore(A);assert.equal((await login(A,{},next)).signedIn,false)
+})
+
+test('persistence: offline logout needs no server or private key and leaves enrollment untouched',opts,async t=>{
+ const {A,ctx,lab,login,accesses,enroll,fresh}=await fixture(t);lab.enable();await enroll(A,'offline-logout',false)
+ const key=accesses.find(([,k])=>k.includes('/v2-'))[1],old=await ctx.credentials.readRecord(key)
+ const original=ctx.credentials.readRecord
+ ctx.credentials.readRecord=async()=>assert.fail('logout must not read the key')
+ const out=await login(A,{action:'logout'});assert.equal(out.state,'signed_out');ctx.credentials.readRecord=original
+ assert.deepEqual(await original(key),old);const r=fresh(false);await r.restore(A);assert.equal((await login(A,{},r)).signedIn,false)
+})
+
+test('persistence: cold SDK reopen restores only original session and excludes archived sessions',opts,async t=>{
+ const {A,ctx,lab,admission,login,enroll,call,life}=await fixture(t,(await import('../e942a13/http.mjs')).startBoard);lab.enable()
+ const a=await enroll(A,'cold-sdk',false);assert.equal((await login(A,{action:'login'})).remembered,true);life.abort()
+ const {resolve}=createRequire(join(sdk,'package.json')),load=name=>import(pathToFileURL(resolve('@deepseek-ai/'+name)))
+ const {Context,Service}=await load('cordis'),{LocalCredentialProvider}=await load('dsh-credentials-local')
+ const c=new Context(),store=new LocalCredentialProvider(c,{path:join(ctx.profileContext.dir,'temporary.yaml'),watch:false})
+ t.after(()=>c.fiber.dispose());for await(const off of store[Service.init]())t.after(off)
+ const ctrl=new AbortController();t.after(()=>ctrl.abort())
+ const agent={...A,session:{...A.session,header:{...A.session.header}}}
+ const cold={...ctx,credentials:store,agents:new Map([[agent.id,agent]])}
+ cold.agents.turnBoundaryOf=ctx.agents.turnBoundaryOf
+ const run=createNative(cold,{admission,lifetime:ctrl.signal})
+ cold.workspaceRegistry.archivedSessionIds.push(agent.id);await run.restore(agent);cold.workspaceRegistry.archivedSessionIds.pop()
+ assert.equal((await login(agent,{},run)).signedIn,false)
+ agent.session.header.createdAt++;await run.restore(agent);assert.equal((await login(agent,{},run)).signedIn,false)
+ agent.session.header.createdAt--;await run.restore(agent);const result=await login(agent,{},run)
+ assert.equal(result.signedIn,true,JSON.stringify(result));assert.equal(result.identity_id,a.identity_id)
+ assert.equal((await call(agent,'inbox',{action:'status'},run)).runtime,'listening')
+ await login(agent,{action:'logout'},run)
 })

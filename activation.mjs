@@ -1,10 +1,48 @@
-import {randomUUID} from 'node:crypto'
+import {randomUUID,sign,verify} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
-import {check,manifest,sha,positive,uuid} from './wire.mjs'
+import {check,manifest,sha,positive,uuid,publicKey,decode} from './wire.mjs'
 import {isScopeGrant} from './scope.mjs'
 const issued=new WeakSet()
 export const activeBinding=b=>issued.has(b)
-// Process-local only. This never upgrades the production grant or restores prior consent.
+// This receipt records intent only. It contains neither credentials nor ACLs.
+// Separate signatures allow an offline stop to drop listening without a key read.
+const receiptBytes=(row,purpose)=>Buffer.from(JSON.stringify(['bb-session-choice-v1',purpose,row]))
+export function loginChoice(local,stamp,privateKey,listen){
+  check(activeBinding(local)&&(!listen||local.channel_inbox===true),'binding_changed')
+  const {scope,key_id,name,identity_id,credential_version,identity_version,auth_seq}=local
+  const row={stamp,scope,key_id,name,identity_id,credential_version,identity_version,auth_seq,nonce:randomUUID()}
+  const proof=purpose=>sign(null,receiptBytes(row,purpose),privateKey).toString('base64url')
+  return {row,login:proof('login'),...(listen?{listen:proof('listen')}:{})}
+}
+export function checkChoice(choice,stamp,binding,record){
+  const row=choice?.row
+  check(row&&row.stamp===stamp&&row.scope===binding.scope&&row.name===record.name&&row.key_id===record.key_id&&
+    uuid(row.identity_id)&&uuid(row.nonce)&&positive(row.credential_version)&&positive(row.identity_version)&&positive(row.auth_seq),'binding_changed')
+  const pub=publicKey(record.public_key,row.key_id)
+  for(const purpose of ['login','listen']){
+    if(purpose==='listen'&&!Object.hasOwn(choice,purpose))continue
+    check(verify(null,receiptBytes(row,purpose),pub,decode(choice[purpose],64)),'binding_changed')
+  }
+}
+// No enrollment, migration approval or key replacement on the recovery path.
+// The original provider and v2 server must both still recognize the same key.
+export async function restoreActivation({binding,trusted,record,choice,stamp,inbox,checkCurrent}){
+  checkChoice(choice,stamp,binding,record)
+  check(!inbox||choice.listen,'binding_changed')
+  const r=await record.client.current(binding.signal),saved=choice.row
+  check(binding.guard()&&r.state==='local_confirmation_required'&&r.write_state==='ready'&&r.credential_status==='active'&&
+    r.identity_id===saved.identity_id&&r.credential_version===saved.credential_version&&r.key_id===saved.key_id&&
+    r.name===saved.name&&r.identity_version>=saved.identity_version&&r.auth_seq>=saved.auth_seq,'binding_changed')
+  const m=manifest(trusted)
+  if(record.legacy)check(!binding.seeded&&r.auditVerified===true&&r.authorizationRestored===false&&
+    r.source_snapshot_id===m.source_snapshot_id&&r.cutover_sha256===m.cutover_sha256,'migration_required')
+  await checkCurrent();check(binding.guard(),'session_changed')
+  const {identity_id,credential_version,identity_version,name,key_id,auth_seq}=r
+  const inheritance=r.succession?{succession:true,inherit_files:r.inherit_files,predecessor_key_id:r.predecessor_key_id,predecessor_credential_version:r.predecessor_credential_version}:{}
+  const local=Object.freeze({...m,scope:binding.scope,...inheritance,...inbox,public_key:record.public_key,identity_id,credential_version,identity_version,name,key_id,auth_seq,approved:true})
+  issued.add(local);return local
+}
+
 export async function activate({binding,trusted,client,public_key,migration,inbox}){
   const m=manifest(trusted)
   const snapshot=async()=>{
