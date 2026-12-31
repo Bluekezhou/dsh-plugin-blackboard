@@ -13,7 +13,8 @@ const clock=()=>performance.now()
 export function directTurn(ctx,agent){
   const session=agent.session,start=ctx.agents.turnBoundaryOf?.(session)?.openTurnStartSeq
   if(start==null||!session.snapshotEvents)return false
-  const inputs=session.snapshotEvents(start).filter(e=>e.type==='user/message')
+  // Host context snapshots are metadata, never authority. Keep every other source.
+  const inputs=session.snapshotEvents(start).filter(e=>e.type==='user/message'&&e.data.source?.kind!=='runtime-context')
   return inputs.length>0&&inputs.every(e=>e.data.source?.kind==='user')
 }
 export function leases(ctx,{trusted,dir,lifetime,accounts}){

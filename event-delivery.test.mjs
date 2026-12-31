@@ -100,3 +100,14 @@ test('idle wake: cancelled claim remains uncertain and never authorizes ACK',asy
  const f=fixture('running');f.ctx.sessions.flush=async()=>{f.inbox.nextStep.shift();setTimeout(()=>{f.agent.status='idle'},20);return true}
  assert.equal(await f.deliver(f.batch),false);assert.equal(f.mayAck(f.batch),false);assert.equal(await f.deliver(f.batch),false);assert.equal(f.calls.length,1)
 })
+
+test('turn boundary: wake only the original queued notice after normal completion',async()=>{
+ for(const reason of ['completed','aborted','error','blocked','changed']){
+   const f=fixture('running');let wakes=0
+   f.events.push({type:'turn/end',data:{turn:7,reason:{kind:reason==='changed'?'completed':reason}}})
+   f.agent.wake=()=>{wakes++;f.admit()}
+   f.ctx.sessions.flush=async()=>{f.agent.status='idle';if(reason==='changed')f.events.push({type:'turn/start',data:{turn:8}});return true}
+   assert.equal(await f.deliver(f.batch),true);assert.equal(await f.deliver(f.batch),true)
+   assert.equal(wakes,reason==='completed'?1:0);assert.equal(f.mayAck(f.batch),reason==='completed');assert.deepEqual(f.calls,['inject'])
+ }
+})

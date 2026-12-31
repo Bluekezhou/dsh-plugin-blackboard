@@ -52,22 +52,33 @@ export function eventDelivery(ctx,agent,binding){
   function mayAck(batch){
     try{return progress(batch)==='admitted'}catch{return false}
   }
+  function completedTurn(){
+    let last
+    for(const e of session.ownEvents())if(e.type==='turn/start'||e.type==='turn/end')last=e
+    return last?.type==='turn/end'&&last.data.reason?.kind==='completed'?last.data.turn:undefined
+  }
   async function deliver(batch){
     const {signal}=batch
     live(signal)
     const record=notice(scope,batch),before=evidence(record)
     // A cancelled or partially recorded dispatch requires review, not a new wake.
     if(before==='delivery_uncertain')return false
+    let closingTurn
     if(before==='absent'){
       live(signal)
       if(agent.status==='idle')agent.steer(record)
-      else agent.inject(record)
+      else {closingTurn=completedTurn();agent.inject(record)}
     }
     const durable=await ctx.sessions.flush(session)
     live(signal)
     check(batch.signal===signal&&notice(scope,batch).content[0].text===record.content[0].text,'batch_changed')
     if(!durable)return false
     let after=evidence(record)
+    // The driver can have checked hasPending but not yet published idle.
+    // Wake the existing queue once, never insert a second copy or retry a cancelled turn.
+    if(after==='queued'&&closingTurn!==undefined&&agent.status==='idle'&&completedTurn()===closingTurn){
+      live(signal);agent.wake();live(signal);after=evidence(record)
+    }
     // claim() drains nextStep before the async prompt and model request setup. An
     // empty queue alone is never proof. Only wait on this exact original insertion.
     if(after==='delivery_uncertain'&&before==='absent'){

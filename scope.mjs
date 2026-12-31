@@ -158,7 +158,7 @@ export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business){
     const display=project(input,seeded)
     // A business check is not a browser receipt. The gateway still verifies each signed request.
     const ordinary=['prepare','create','note','file'].includes(display.operation)||
-      (display.operation==='activate'&&!display.channel_inbox&&!display.succession&&display.credential_version===1)||
+      (display.operation==='activate'&&!display.succession&&display.credential_version===1)||
       (display.operation==='channel'&&!['archive','restore'].includes(display.action))
     const serverOnly=ordinary&&typeof business==='function'
     if(serverOnly&&!business(display))deny('direct_request_required')

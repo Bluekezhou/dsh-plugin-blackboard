@@ -88,23 +88,24 @@ export function aggregate(ctx,{dir,trusted:m,lifetime,accounts}){
         check(live()&&await delivery.deliver(batch(x)),'delivery_uncertain')
       }
     }
-    // A message or a caller-supplied ID alone is not a membership application.
-    // Recheck a previously resolved, still admitted event from this exact activation.
+    // ACK advances delivery, not membership. Retain only bounded references for
+    // this activation. Never trust a cached decision, role or event body.
+    const acknowledged=new Map()
     async function application(target,caller){
       return serial(async()=>{
-        for(const x of row.batches){
+        let ref=acknowledged.get(target.application_id),pendingBatch
+        if(!ref)for(const x of row.batches){
           if(!resolved.has(x.id)||!delivery.mayAck(batch(x)))continue
-          for(const ref of x.refs){
-            if(applications.get(ref.seq)!==target.application_id)continue
-            const {event:e,proof}=await open().inboxItem(ref)
-            check(live()&&caller.guard()&&delivery.mayAck(batch(x)),'delivery_uncertain')
-            check(proof==='server_notification'&&e?.type==='join_request'&&e.channel_id===target.channel_id&&
-              e.application_id===target.application_id&&e.identity_id===target.identity_id&&
-              e.credential_version===target.credential_version,'not_pending')
-            return true
-          }
+          ref=x.refs.find(r=>applications.get(r.seq)===target.application_id)
+          if(ref){pendingBatch=x;break}
         }
-        throw Error('not_pending')
+        check(ref,'application_evidence_required')
+        const {event:e,proof}=await open().inboxItem(ref)
+        check(live()&&caller.guard()&&(!pendingBatch||delivery.mayAck(batch(pendingBatch))),'delivery_uncertain')
+        check(proof==='server_notification'&&e?.type==='join_request'&&e.channel_id===target.channel_id&&
+          e.application_id===target.application_id&&e.identity_id===target.identity_id&&
+          e.credential_version===target.credential_version,'not_pending')
+        return true
       })
     }
     const applications=new Map()
@@ -121,6 +122,13 @@ export function aggregate(ctx,{dir,trusted:m,lifetime,accounts}){
         }
         check(processed===true&&same(seqs,exact)&&same(resolved.get(id),exact),'processing_required')
         check(delivery.mayAck(batch(x)),'delivery_uncertain');discard(x,items)
+        for(const item of valid){
+          if(item.proof!=='server_notification'||item.event.type!=='join_request')continue
+          const ref=x.refs.find(r=>r.seq===item.event.seq)
+          if(!ref)continue
+          acknowledged.set(item.event.application_id,ref)
+          if(acknowledged.size>256)acknowledged.delete(acknowledged.keys().next().value)
+        }
         return {state:'processed',batch_id:id,confirmed:valid.map(i=>i.event.seq),invalidated:items.filter(i=>i.invalidated).map(i=>i.seq)}
       })
     }

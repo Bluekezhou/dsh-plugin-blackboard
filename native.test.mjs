@@ -591,7 +591,7 @@ test('aggregate: single inbox follows memberships, isolates pending applications
  const ch=(who,action,channel_id,extra={})=>call(who,'channel',{action,channel_id,...extra})
  const send=body=>call(B,'post',{channel:'news',recipients:[a.identity_id],body})
  const box=(action,args={})=>call(A,'inbox',{action,...args})
- const activate=async()=>{const r=await login(A,{action:'activate',channel_inbox:true});assert.equal(r.state,'signed_in',JSON.stringify(r));assert.equal(seen.channel_inbox,true);return r}
+ const activate=async()=>{const r=await login(A,{action:'activate',channel_inbox:true});assert.equal(r.state,'signed_in',JSON.stringify(r));assert.equal(seen,undefined);return r}
  async function wait(n){
    const deadline=performance.now()+3200;let s
    do{s=await box('status');if(s.batches?.length>=n&&s.batches.every(x=>x.progress==='queued'))return s;await delay(20)}while(performance.now()<deadline)
@@ -600,7 +600,7 @@ test('aggregate: single inbox follows memberships, isolates pending applications
  function admit(){while(A.inbox.nextStep.length)A.session.ownEvents().push({type:'user/message',data:A.inbox.nextStep.shift()})}
  await ch(A,'create','news');await ch(B,'join','news');await ch(A,'create','project',{visibility:'private'})
  assert.equal((await send('before activation')).state,'committed')
- const first=await activate();assert.equal(seen.inbox_resume,false);assert.equal(first.inbox.batches.length,0)
+ const first=await activate();assert.equal(first.inbox.batches.length,0)
  assert.equal((await call(A,'subscribe',{action:'listen',channel:'news',broadcast:true,since:2})).state,'invalid_arguments')
  const post=await send('after activation');assert.equal(post.state,'committed')
  const [one]=(await wait(1)).batches;assert.equal(wakes,1);assert.doesNotMatch(JSON.stringify(A.inbox),/after activation/)
@@ -618,7 +618,7 @@ test('aggregate: single inbox follows memberships, isolates pending applications
  assert.equal((await box('stop')).runtime,'stopped')
  assert.equal((await call(B,'post',{channel:'project',body:'offline broadcast',recipients:[]})).state,'committed')
  assert.equal((await box('status')).runtime,'stopped')
- await activate();assert.equal(seen.inbox_resume,true)
+ await activate();assert.equal(seen,undefined)
  const offline=(await wait(1)).batches[0];admit();assert.equal((await box('resolve',{batch_id:offline.batch_id})).items[0].body,'offline broadcast')
  await box('stop');await activate();assert.equal((await box('status')).batches[0].batch_id,offline.batch_id);assert.equal(wakes,3)
  await box('stop')
@@ -820,7 +820,7 @@ test('server policy: no Web confirmation for ordinary identity, signed writes or
  assert.equal((await ch(A,'approve',{...target,role:'viewer'})).channel_state,'active')
  assert.equal((await ch(B,'info')).result.role,'viewer');assert.deepEqual(intents,[])
  assert.equal((await call(A,'channel',{action:'archive',channel_id:channel},denied)).state,'owner_proof_unavailable')
- assert.equal((await login(A,{action:'activate',channel_inbox:true},denied)).state,'owner_proof_unavailable')
+ assert.equal((await login(A,{action:'activate',channel_inbox:true},denied)).state,'signed_in');await call(A,'inbox',{action:'stop'},denied)
 })
 
 test('server policy: no stale admission after withdrawal, lifecycle change, demotion or reload',opts,async t=>{
@@ -840,7 +840,7 @@ test('server policy: no stale admission after withdrawal, lifecycle change, demo
  assert.equal((await ch(A,'approve',current,restarted)).state,'channel_access_denied');assert.equal((await ch(C,'pending')).result.length,1)
 })
 
-for(const decision of ['approve','reject','archive','withdraw','demote','old'])test('cross-turn: '+decision+' requires a live verified applicant, not a chat',opts,async t=>{
+for(const decision of ['approve','reject','archive','withdraw','demote','old','ack','mixed','restart'])test('cross-turn: '+decision+' requires a live verified applicant, not a chat',opts,async t=>{
  const {A,B,actor,lab,enroll,call,login,intents}=await fixture(t,(await import(decision==='old'?'../latest/http.mjs':'../fixed-cas/http.mjs')).startBoard);lab.enable()
  const a=await enroll(A,'moderator',false),b=await enroll(B,'candidate',false),C=actor(false),c=await enroll(C,'otheradmin',false)
  let wakes=0;A.steer=m=>{wakes++;A.inject(m)}
@@ -861,12 +861,28 @@ for(const decision of ['approve','reject','archive','withdraw','demote','old'])t
    await box('resolve',{batch_id:batch.batch_id});assert.equal((await ch(A,'approve',target)).state,'unsupported')
    assert.equal((await ch(A,'pending')).result.length,1);await box('stop');return
  }
- assert.equal((await ch(A,'approve',target)).state,'not_pending')
+ assert.equal((await ch(A,'approve',target)).state,'application_evidence_required')
  const r=await box('resolve',{batch_id:batch.batch_id});assert.equal(r.items[0].event.application_id,target.application_id)
  assert.equal((await ch(A,'pending')).result.length,1)
  assert.equal((await ch(A,'approve',{...target,role:'admin'})).state,'channel_access_denied')
- assert.equal((await ch(A,'approve',{...target,application_id:randomUUID()})).state,'not_pending')
+ assert.equal((await ch(A,'approve',{...target,application_id:randomUUID()})).state,'application_evidence_required')
  assert.equal((await ch(A,'update',{description:'bad'})).state,'direct_request_required')
+ if(decision!=='approve'&&decision!=='reject'){
+   assert.equal((await box('ack',{batch_id:batch.batch_id,seqs:batch.seqs,processed:true})).state,'processed')
+   assert.equal((await ch(A,'pending')).result[0].application_id,target.application_id)
+   assert.deepEqual((await box('status')).batches,[])
+   if(decision==='mixed'||decision==='restart'){
+     const wake=A.session.snapshotEvents;await box('stop')
+     A.session.snapshotEvents=()=>['user','runtime-context'].map(kind=>({type:'user/message',data:{source:{kind}}}))
+     if(decision==='restart'){
+       assert.equal((await login(A,{action:'activate',channel_inbox:true})).state,'signed_in');A.session.snapshotEvents=wake
+       assert.equal((await ch(A,'approve',target)).state,'application_evidence_required');await box('stop');return
+     }
+   }
+   if(decision==='mixed'||decision==='ack'){
+     assert.equal((await ch(A,'approve',target)).channel_state,'active');await box('stop');return
+   }
+ }
  const count=intents.length
  if(decision==='archive'){await ch(C,'archive');await ch(C,'restore');assert.equal((await ch(A,'approve',target)).state,'not_pending')}
  else if(decision==='withdraw'){await ch(B,'leave');await ch(B,'join');assert.equal((await ch(A,'approve',target)).state,'not_pending')}
@@ -1003,4 +1019,19 @@ test('only login accepts integer seconds',opts,async t=>{
  for(const wait_seconds of [-1,0.25,601,'120',null])assert.equal((await login(A,{action:'login',identity:'bad',wait_seconds})).state,'invalid_arguments')
  for(const action of ['prepare','submit','activate','status','migration','succession'])assert.equal((await login(A,{action,wait_seconds:0})).state,'invalid_arguments')
  assert.equal(accesses.filter(([op])=>op==='modify').length,0)
+})
+
+test('inbox origin: direct start and resume without prompts, no wake or mixed peer authorization',opts,async t=>{
+ const {A,lab,enroll,login,call,intents}=await fixture(t,(await import('../fixed-cas/http.mjs')).startBoard);lab.enable()
+ await enroll(A,'owner-inbox',false)
+ const source=(...kinds)=>{A.session.snapshotEvents=()=>kinds.map(kind=>({type:'user/message',data:{source:{kind}}}))}
+ const start=()=>login(A,{action:'activate',channel_inbox:true})
+ for(const input of [[],['runtime-context'],['blackboard'],['user','blackboard'],['user','session-link'],['user',undefined]]){
+   source(...input);assert.equal((await start()).state,'direct_request_required');assert.equal((await call(A,'inbox',{action:'status'})).runtime,'stopped')
+ }
+ for(let i=0;i<2;i++){
+   source('runtime-context','user','runtime-context');assert.equal((await start()).state,'signed_in');assert.equal((await call(A,'inbox',{action:'stop'})).runtime,'stopped')
+   source('blackboard');assert.equal((await start()).state,'direct_request_required')
+ }
+ assert.deepEqual(intents,[])
 })
