@@ -271,8 +271,8 @@ test('legacy server never receives a channel note as a global write',opts,async 
  assert.equal(intents.length,n)
 })
 
-test('native 205: already activated migration uses current roles; fresh process still needs migration',opts,async t=>{
- const {A,B,ctx,lab,admission,bridge,life,login,intents,accesses,call,unchanged}=await fixture(t)
+async function migrationActor(t,server){
+ const {A,B,ctx,lab,admission,bridge,life,login,intents,enroll,call,unchanged}=await fixture(t,server)
  lab.enable()
  const {dir:profile,origin,legacy,expected}=lab,{key_id,server_key_id,name}=legacy
  command(A,'迁移黑板身份 '+name)
@@ -287,6 +287,11 @@ test('native 205: already activated migration uses current roles; fresh process 
    return createNative(ctx,{admission,bridge:consent,lifetime:life.signal,legacyProvider:legacyEvidence({manifestDir:profile,legacyAuditSha256:sha(bytes,'hex')},admission)})
  }
  const check=async(dispatch,state,action='migration',agent=A)=>{const r=await login(agent,{action},dispatch);assert.equal(r.state,state);return r}
+ return {A,B,ctx,lab,login,call,build,check,unchanged,old,slot,name,intents,enroll}
+}
+
+test('native 205: already activated migration uses current roles; fresh process still needs migration',opts,async t=>{
+ const {A,ctx,lab,call,build,check,unchanged,old,slot}=await migrationActor(t)
  const d=build();await check(d,'local_confirmation_required');const a=await check(d,'signed_in','activate')
  const channel_id='project'
  await lab.admin('channels/create',{channel_id,mode:'approval'})
@@ -1117,4 +1122,42 @@ test('name collision: signed decline then explicit separate request only; no leg
  await lab.admin('requests/decide',{kind:'succession',inherit_files:false,subject_request_id:res.subject_request_id,subject_request_digest:res.subject_request_digest,expected_request_version:1,decision:'approve',approved_scopes:[]})
  command(C,'启用接替黑板身份 '+identity,'session-link');assert.equal((await login(C,{action:'activate'},denied)).state,'direct_request_required')
  command(C,'启用接替黑板身份 '+identity);const current=await login(C,{action:'activate'},denied);assert.equal(current.identity_id,a.identity_id);assert.equal(current.credential_version,2);assert.equal(current.key_id,first.key_id);assert.deepEqual(intents,[])
+})
+
+for(const mode of ['combined','separate','resume','mismatch'])test('migration inbox: '+mode,opts,async t=>{
+ const {A,B,ctx,login,call,build,check,unchanged,old,slot,name,intents,enroll}=await migrationActor(t,(await import('../fixed-cas/http.mjs')).startBoard)
+ const d=build(),text='迁移黑板身份 '+name
+ const activate=()=>login(A,{action:'activate',channel_inbox:true},d)
+ const box=(action,args={})=>call(A,'inbox',{action,...args},d)
+ A.steer=m=>A.inject(m)
+ if(mode==='mismatch'){
+   command(A,text+'-other 并开启监听');await check(d,'explicit_target_required')
+   command(A,text);await check(d,'local_confirmation_required');assert.equal((await activate()).state,'explicit_target_required')
+   command(A,text+' 并开启监听');await check(d,'local_confirmation_required');await check(d,'explicit_target_required','activate')
+   command(A,text+' 并开启监听','blackboard');await check(d,'direct_request_required');return
+ }
+ command(A,text+(mode==='separate'?'':mode==='resume'?' 并恢复监听':' 并开启监听'))
+ await check(d,'local_confirmation_required')
+ if(mode==='separate'){
+   await check(d,'signed_in','activate');assert.equal((await box('status')).runtime,'stopped')
+   command(A,'开启监听')
+ }
+ const r=await activate();assert.equal(r.state,'signed_in',JSON.stringify(r));assert.equal(r.inbox.runtime,'starting')
+ const end=performance.now()+2500;let state
+ do{await delay(20);state=await box('status')}while(state.runtime==='starting'&&performance.now()<end)
+ assert.equal(state.runtime,'listening')
+ await enroll(B,'migration-sender',false)
+ const channel='migration-room'
+ await call(B,'channel',{action:'create',channel_id:channel})
+ assert.equal((await call(A,'channel',{action:'join',channel_id:channel},d)).state,'active')
+ assert.equal((await call(B,'post',{channel,body:'hello',recipients:[r.identity_id]})).state,'committed')
+ const deadline=performance.now()+3500
+ while(!A.inbox.nextStep.length&&performance.now()<deadline)await delay(20)
+ assert.equal(A.inbox.nextStep.length,1)
+ A.session.ownEvents().push({type:'user/message',data:A.inbox.nextStep.shift()})
+ const [{batch_id,seqs}]=(await box('status')).batches
+ assert.equal((await box('resolve',{batch_id})).items[0].body,'hello')
+ assert.equal((await box('ack',{batch_id,seqs,processed:true})).state,'processed')
+ assert.equal((await box('stop')).runtime,'stopped')
+ assert.deepEqual(intents,[]);assert.deepEqual(await ctx.credentials.readRecord(slot),old);unchanged()
 })

@@ -122,6 +122,11 @@ export function createNative(ctx,{admission,bridge,lifetime,legacyProvider}){
       const now=ownerCommand(agent)
       if(!now||now.start!==owner.start||now.rpcId!==owner.rpcId||now.text!==owner.text)return false
       if(d.operation==='save')return name==='blackboard_file'&&args.action==='save'&&args.id===d.file_id&&requested(owner.text,'save',d.file_id,false)
+      // The read-only migration probe has no inbox argument. Accept either exact
+      // command here; activation below must still match the actual inbox plan.
+      if(name==='blackboard_login'&&args.action==='migration'&&d.operation==='migration'){
+        return requested(owner.text,'migration',d.name,false)||requested(owner.text,'migration',d.name,true)
+      }
       const action=d.operation==='migration'&&args.action==='activate'?'activate':d.operation
       return name==='blackboard_login'&&args.action===action&&requested(owner.text,d.operation,d.name,d.channel_inbox===true)
     }

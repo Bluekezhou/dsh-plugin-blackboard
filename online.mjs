@@ -411,7 +411,10 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
     check(now.identity_id===s.identity_id&&now.credential_version===s.credential_version&&now.key_id===s.key_id&&
       Array.isArray(now.scopes)&&now.scopes.every(r=>label(r.channel_id)&&validRole(r.role))&&
       new Set(now.scopes.map(r=>r.channel_id)).size===now.scopes.length,'current_mismatch')
-    return {...now,state:'local_confirmation_required',write_state:'ready'}
+    // wire.verifyResponse already checked the echo for this particular request.
+    // Two independent current reads must compare the identity, not their RPC IDs.
+    const {request_id,request_digest,...identity}=now
+    return {...identity,state:'local_confirmation_required',write_state:'ready'}
   }
   return Object.freeze({read,history,write,lookup,inboxLatest,inboxPage,inboxItem,precheck,predecessor,currentIdentity,permitSnapshot,acceptsManifest:value=>value===trusted})
 }
