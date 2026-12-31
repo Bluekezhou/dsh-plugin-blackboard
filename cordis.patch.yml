@@ -1,4 +1,7 @@
+# Fail closed until the operator has supplied the full independently reviewed v2 config.
 - insert:
     - id: blackboard
       name: dsh-plugin-blackboard
-      config: {}
+      config:
+        protocol: 2
+        enableV2: false

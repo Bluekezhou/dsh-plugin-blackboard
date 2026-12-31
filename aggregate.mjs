@@ -1,0 +1,158 @@
+import {randomUUID,sign,verify} from 'node:crypto'
+import {lstatSync,readFileSync,writeFileSync,renameSync,openSync,closeSync,fsyncSync,realpathSync} from 'node:fs'
+import {join} from 'node:path'
+import {setTimeout as delay} from 'node:timers/promises'
+import {isDeepStrictEqual as same} from 'node:util'
+import {check,sha,positive,uuid,parseBytes,publicKey,decode} from './wire.mjs'
+import {bindScope,scopeInfo} from './scope.mjs'
+import {activeBinding} from './activation.mjs'
+import {eventDelivery} from './event-delivery.mjs'
+import {onlineClient} from './online.mjs'
+import {transient} from './background.mjs'
+
+const nat=n=>Number.isSafeInteger(n)&&n>=0
+const domain=(m,scope,r)=>sha(JSON.stringify(['bb-channel-inbox-v1',m.origin,m.server_key_id,m.board_id,m.migration_id,m.migration_epoch,m.log_generation,scope,r.identity_id,r.credential_version,r.key_id]),'hex')
+const bytes=row=>Buffer.from(JSON.stringify(['bb-event-progress-v1',row]))
+function storage(dir,m,scope,r,public_key){
+  const id=domain(m,scope,r),path=join(dir,'inbox-'+id+'.json'),pub=publicKey(public_key,r.key_id)
+  const read=()=>{
+    const folder=lstatSync(dir)
+    check(folder.isDirectory()&&realpathSync(dir)===dir&&folder.uid===process.getuid()&&!(folder.mode&0o077),'unsafe_directory')
+    const s=lstatSync(path,{throwIfNoEntry:false})
+    if(!s)return null
+    check(s.isFile()&&s.nlink===1&&s.uid===process.getuid()&&!(s.mode&0o077)&&s.size<=1048576,'invalid_checkpoint')
+    return readFileSync(path,'utf8')
+  }
+  let snapshot=read()
+  check(!lstatSync(path+'.new',{throwIfNoEntry:false}),'manual_review')
+  const load=()=>{
+    if(!snapshot)return null
+    const {row,signature}=parseBytes(Buffer.from(snapshot))
+    check(verify(null,bytes(row),pub,decode(signature,64))&&row.id===id&&nat(row.next)&&nat(row.latest)&&row.next<=row.latest&&Array.isArray(row.batches)&&Array.isArray(row.invalidated),'invalid_checkpoint')
+    return row
+  }
+  const save=(row,privateKey,live)=>{
+    check(live()&&read()===snapshot,'changed_snapshot')
+    const text=JSON.stringify({row,signature:sign(null,bytes(row),privateKey).toString('base64url')})
+    check(Buffer.byteLength(text)<=1048576,'invalid_checkpoint')
+    writeFileSync(path+'.new',text,{flag:'wx',mode:0o600,flush:true})
+    check(live()&&read()===snapshot,'changed_snapshot');renameSync(path+'.new',path)
+    const fd=openSync(dir,'r');try{fsyncSync(fd)}finally{closeSync(fd)}
+    snapshot=text
+  }
+  return {id,load,save}
+}
+export function inboxPlan(dir,m,scope,r,public_key,latest){
+  const row=storage(dir,m,scope,r,public_key).load()
+  check(nat(latest)&&(!row||latest>=row.latest),'inbox_rollback')
+  return {channel_inbox:true,inbox_since:row?.next??latest,inbox_resume:!!row}
+}
+export function aggregate(ctx,{dir,trusted:m,lifetime,accounts}){
+  const running=new Map(),ended=new Map()
+  const active=b=>running.get(b.scope)
+  const status=b=>active(b)?.status()??ended.get(b.scope)??{runtime:'stopped'}
+  async function stop(b){const job=active(b);if(!job)return status(b);job.cancel('stopped');await job.done;return status(b)}
+  function start(b,local,privateKey){
+    check(activeBinding(local)&&local.channel_inbox===true&&!active(b),'ineligible')
+    const {agent}=scopeInfo(b),ctrl=new AbortController(),signal=AbortSignal.any([ctrl.signal,lifetime]),callId=randomUUID()
+    const host=bindScope(ctx,{agent,signal,callId,rootCallId:callId},lifetime,()=>m,null)
+    const live=()=>!signal.aborted&&host.guard()&&accounts.stillActive(host,local)
+    check(live()&&b.guard(),'session_changed')
+    const disk=storage(dir,m,b.scope,local,local.public_key)
+    let row=disk.load(),reason=null,runtime='starting',release,lock=Promise.resolve(),retries=0
+    check(!!row===local.inbox_resume&&(!row||row.next===local.inbox_since),'changed_snapshot')
+    const commit=next=>{disk.save(next,privateKey,live);row=next}
+    if(!row)commit({id:disk.id,next:local.inbox_since,latest:local.inbox_since,batches:[],invalidated:[]})
+    const cancel=why=>{if(!signal.aborted){reason=why;ctrl.abort()}}
+    const open=()=>onlineClient({trusted:m,binding:host,local,privateKey,dir})
+    const stream=open(),delivery=eventDelivery(ctx,agent,host),resolved=new Map()
+    const batch=x=>({...x,signal})
+    const serial=async fn=>{const result=lock.then(()=>{check(live(),'session_changed');return fn()});lock=result.catch(()=>{});return result}
+    const describe=()=>({runtime,reason,next:row.next,latest:row.latest,invalidated:row.invalidated.slice(),batches:row.batches.map(x=>({batch_id:x.id,seqs:x.refs.map(r=>r.seq),progress:delivery.progress(batch(x))}))})
+    async function readBatch(x,api){
+      const list=[]
+      for(const ref of x.refs){check(live(),'session_changed');list.push(await api.inboxItem(ref))}
+      return list
+    }
+    function discard(x,items){
+      const invalid=items.filter(i=>i.invalidated).map(i=>i.seq)
+      commit({...row,batches:row.batches.filter(o=>o.id!==x.id),invalidated:[...row.invalidated,...invalid].slice(-128)})
+      resolved.delete(x.id)
+      for(const ref of x.refs)applications.delete(ref.seq)
+    }
+    async function dispatchPending(){
+      for(const x of row.batches){
+        if(delivery.progress(batch(x))!=='absent')continue
+        const items=await readBatch(x,open())
+        if(items.every(i=>i.invalidated)){discard(x,items);continue}
+        check(live()&&await delivery.deliver(batch(x)),'delivery_uncertain')
+      }
+    }
+    // A message or a caller-supplied ID alone is not a membership application.
+    // Recheck a previously resolved, still admitted event from this exact activation.
+    async function application(target,caller){
+      return serial(async()=>{
+        for(const x of row.batches){
+          if(!resolved.has(x.id)||!delivery.mayAck(batch(x)))continue
+          for(const ref of x.refs){
+            if(applications.get(ref.seq)!==target.application_id)continue
+            const {event:e,proof}=await open().inboxItem(ref)
+            check(live()&&caller.guard()&&delivery.mayAck(batch(x)),'delivery_uncertain')
+            check(proof==='server_notification'&&e?.type==='join_request'&&e.channel_id===target.channel_id&&
+              e.application_id===target.application_id&&e.identity_id===target.identity_id&&
+              e.credential_version===target.credential_version,'not_pending')
+            return true
+          }
+        }
+        throw Error('not_pending')
+      })
+    }
+    const applications=new Map()
+    async function settle(action,id,seqs,processed,caller){
+      return serial(async()=>{
+        const x=row.batches.find(o=>o.id===id);check(x&&uuid(id),'unknown_reference')
+        check(delivery.mayAck(batch(x)),'delivery_uncertain')
+        const items=await readBatch(x,open());check(live()&&caller.guard(),'session_changed')
+        const exact=x.refs.map(r=>r.seq),valid=items.filter(i=>!i.invalidated)
+        if(!valid.length){discard(x,items);return {state:'invalidated',batch_id:id,seqs:exact}}
+        if(action==='resolve'){
+          for(const item of valid)if(item.event.type==='join_request')applications.set(item.event.seq,item.event.application_id)
+          resolved.set(id,exact);return {batch_id:id,seqs:exact,items}
+        }
+        check(processed===true&&same(seqs,exact)&&same(resolved.get(id),exact),'processing_required')
+        check(delivery.mayAck(batch(x)),'delivery_uncertain');discard(x,items)
+        return {state:'processed',batch_id:id,confirmed:valid.map(i=>i.event.seq),invalidated:items.filter(i=>i.invalidated).map(i=>i.seq)}
+      })
+    }
+    async function loop(){
+      try{
+        while(live()){
+          try{
+            await serial(dispatchPending)
+            if(row.batches.length>=32){runtime='backpressure';await delay(1000,null,{signal});continue}
+            runtime='listening';const from=row.next,page=await stream.inboxPage(from,30)
+            await serial(async()=>{
+              check(page.latest>=row.latest&&row.next===from,'inbox_rollback')
+              const batches=page.refs.length?[...row.batches,{id:randomUUID(),refs:page.refs}]:row.batches
+              if(page.next!==from||page.latest!==row.latest)commit({...row,batches,next:page.next,latest:page.latest})
+            });retries=0
+          }catch(e){
+            if(signal.aborted)break
+            if(!transient(e)||retries>=6)throw e
+            runtime='backoff';await delay(Math.min(30000,1000*2**retries++),null,{signal})
+          }
+        }
+      }catch(e){if(!signal.aborted)reason=['revoked','frozen','inbox_rollback','invalid_event','delivery_uncertain','changed_snapshot'].includes(e.message)?e.message:'verification_failed'}
+      finally{
+        cancel(reason??'session_changed');await lock;release?.();running.delete(b.scope)
+        ended.set(b.scope,{runtime:reason==='stopped'?'stopped':'paused',reason:reason??'unloaded',pending:row.batches.length})
+      }
+    }
+    if(agent.ctx?.effect)release=agent.ctx.effect(()=>()=>cancel('session_changed'))
+    const job={status:describe,settle,application,cancel,local,live};running.set(b.scope,job)
+    const launch=()=>Promise.resolve().then(loop)
+    job.done=ctx.agents.withoutInitiator?ctx.agents.withoutInitiator(launch):launch()
+    return describe()
+  }
+  return {active,status,stop,start}
+}

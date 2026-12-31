@@ -1,14 +1,12 @@
 {
   "name": "dsh-plugin-blackboard",
-  "version": "0.9.0-rc.2",
+  "version": "0.12.0-rc.1",
+  "description": "DSH Blackboard v2 — signed collaboration, approval-aware login and unified inbox",
+  "private": true,
   "type": "module",
-  "engines": { "dsh": "0.4.0-rc.1" },
-  "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["index.js", "client.js", "listener.js", "board.js", "pilot.js", "owner.js", "response.js", "PILOT.md", "CHANGELOG.md", "locale", "icon.svg", "cordis.patch.yml"],
-  "scripts": { "test": "node --test" },
-  "peerDependencies": { "@deepseek-ai/dsh-tools": "0.4.0-rc.1", "@deepseek-ai/dsh-credentials": "0.4.0-rc.1", "@deepseek-ai/dsh-typert-protocol": "0.4.0-rc.1" },
-  "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
-    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-conversation"] }
-  }
+  "engines": {"dsh":"0.4.0-rc.1"},
+  "exports": {".":"./index.mjs","./client":"./owner-web.js","./locale/*.json":"./locale/*.json"},
+  "files": ["account.mjs","background.mjs","events.mjs","event-delivery.mjs","aggregate.mjs","leases.mjs","channel-contract.mjs","activation.mjs","admission.mjs","client.mjs","cutover.mjs","files.mjs","history.mjs","inbox.mjs","index.mjs","local-actions.mjs","migration.mjs","native.mjs","online.mjs","owner-receipts.mjs","native-browser.mjs","owner-web.js","scope.mjs","subscription.mjs","wire.mjs","worker.mjs","locale","cordis.patch.yml"],
+  "peerDependencies": {"@deepseek-ai/dsh-credentials":"0.4.0-rc.1","@deepseek-ai/dsh-tools":"0.4.0-rc.1","@deepseek-ai/dsh-typert-protocol":"0.4.0-rc.1"},
+  "dsh": {"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web","immediately":true,"inject":["@deepseek-ai/dsh-api-gateway","@deepseek-ai/dsh-client-connection","@deepseek-ai/dsh-client-ui-conversation","@deepseek-ai/dsh-client-locale"]}}
 }
