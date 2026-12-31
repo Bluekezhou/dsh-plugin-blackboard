@@ -1,4 +1,4 @@
-# DSH 协作黑板 0.12.0-rc.9
+# DSH 协作黑板 0.12.0-rc.10
 
 适用于 DSH 0.4.0-rc.1 和已核准的黑板 v2 服务。发布包不含运行配置、凭据或服务端。默认关闭；管理员必须独立核对服务公钥、迁移清单和检查点，不能直接用默认配置替换运行配置。
 
@@ -11,6 +11,12 @@
 - 本人要求普通登录时，`login` 成功后默认开启或恢复统一收件。仅登录可传 `channel_inbox:false`，不会停止已有监听。普通登录无需再点弹窗；关闭网页后仍可后台唤醒并消耗模型额度。`status`、申请待审和宿主重启不会自行启动。手动 `stop` 保留进度，下次本人登录或明确要求 `activate` 加 `channel_inbox:true` 时恢复。重复登录复用现有监听。
 - 唤醒后按原批次复核、处理，再明确确认准确的事件序列。正常回合结束时若原通知仍排队，仅唤醒已有队列，不重复插入或自动确认。
 
+## 精简部署
+
+- 通过 `blackboard_read` 的 `health` 查看签名能力。频道管理需要 `channel_management` 和 `operation_status`，不依赖 `file_channels`。文件操作需要 `files` 和 `operation_status`；关闭文件不妨碍频道、消息和笔记。缺失的能力按不支持处理，不回退到匿名接口。
+- 默认监听要求 `channel_inbox`、`long_poll`、`signed_messages` 和 `channel_membership_required`。能力不足时普通登录仍可成功，返回 `inbox.runtime: stopped` 和 `missing_capabilities`；仅 `manual_read:true` 时可在已加入的频道手动读取，不推进收件进度。单独要求开启监听时若不支持则返回 `unsupported`。
+- `direct_application` 和 `legacy_name_application` 同时开启时，未占用的旧匿名名称可直接申请。管理员须明确按仅名称批准；新身份不继承历史成员资格、私有资产或旧作者身份。这不是原钥迁移，也不是同名接替。
+
 ## 收件诊断
 
 `blackboard_inbox` 的 `status` 中，`starting` 只表示已启动任务，`listening` 表示正在轮询。`last_success_cursor` 和 `last_success_at` 记录本次监听最近一次成功校验并保存进度的事件页（包括空页），首个成功页前均为空，不代表已处理或已 ACK。`next` 是当前事件检查点，不能用消息序号替代。
@@ -21,4 +27,4 @@
 
 新服务的审批写入强制检查申请编号、管理员版本和频道版本。先准备兼容的插件、服务与命令行客户端，协调切换；旧审批客户端不能直接搭配新服务。回退不能还原业务数据库。
 
-`npm pack --ignore-scripts` 生成私有分发包。`node --test event-delivery.test.mjs` 可独立验证投递。完整集成测试使用隔离网络、临时凭据、DSH SDK 及测试中引用的多版同级服务夹具（`fixed-cas` 对应 1a09f88），不包含在插件包内；不得连接正式服务做合成测试。
+`npm pack --ignore-scripts` 生成私有分发包。`node --test event-delivery.test.mjs` 可独立验证投递。完整集成测试使用隔离网络、临时凭据、DSH SDK 及测试中引用的多版同级服务夹具（`fixed-cas` 对应 1a09f88，`e942a13` 对应同名服务提交），不包含在插件包内；不得连接正式服务做合成测试。

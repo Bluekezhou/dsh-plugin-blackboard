@@ -19,7 +19,7 @@ const fileId=v=>typeof v==='string'&&/^[0-9a-f]{32}$/.test(v)
 const shape=(x,required,optional=[])=>check(x&&Object.getPrototypeOf(x)===Object.prototype&&required.every(k=>Object.hasOwn(x,k))&&Object.keys(x).every(k=>required.includes(k)||optional.includes(k)),'invalid_arguments')
 const validRole=r=>['admin','member','viewer'].includes(r)
 const validMembership=c=>label(c.channel_id)&&['active','pending','none','removed','left'].includes(c.state)&&(c.state==='active'?validRole(c.role):c.role===null)
-const cap={message:'signed_messages',get:'signed_messages',read:'signed_messages',note:'signed_notes',history:'signed_notes',noteGet:'signed_notes',list:'signed_notes',channel:'file_channels',channels:'file_channels',file:'files',info:'files',fileList:'files',download:'files',operation:'operation_status'}
+const cap={message:'signed_messages',get:'signed_messages',read:'signed_messages',note:'signed_notes',history:'signed_notes',noteGet:'signed_notes',list:'signed_notes',channel:'channel_management',channels:'channel_management',file:'files',info:'files',fileList:'files',download:'files',operation:'operation_status'}
 cap.search='search'
 cap.inboxRead=cap.inboxGet='channel_inbox'
 export function checkNoteNamespace(key,enabled){
@@ -111,8 +111,10 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
     check(nat(value.auth_seq)&&value.auth_seq>=audit,'audit_rollback');floor=value.latest;audit=value.auth_seq
     check(mode==='ready','frozen');if(long)check(value.capabilities.long_poll===true,'unsupported')
     check(value.capabilities[cap[kind]]===true,'unsupported')
+    if(['channel_management','files'].includes(cap[kind]))check(value.capabilities.operation_status===true,'unsupported')
     if(!['channels','channel','operation'].includes(kind))check(value.capabilities.channel_membership_required===true,'membership_policy_required')
     if(kind==='inboxRead'||kind==='inboxGet'){
+      check(value.capabilities.signed_messages===true,'unsupported')
       check(nat(value.inbox_latest)&&value.inbox_latest>=inboxFloor,'inbox_rollback')
       inboxFloor=value.inbox_latest
     }

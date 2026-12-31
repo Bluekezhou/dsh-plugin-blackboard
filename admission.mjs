@@ -84,6 +84,14 @@ export function offlineAdmission({clientBytes,approvedDigest,origin,pin,cutoverB
   if(allowBound)admitted.set(cutover,'unverified')
   approved.add(handle);return handle
 }
+// Only expose known booleans from the verified response. A missing flag never
+// enables a feature, including on servers predating that feature.
+const publicFlags=['identity_v2','signed_requests','signed_responses','signed_messages','signed_notes','search',
+  'channel_membership_required','direct_application','legacy_name_application','private_channels','channel_management',
+  'identity_succession','channel_decision_cas','channel_inbox','channel_lifecycle','long_poll','operation_status','files']
+export function missingInboxCapabilities(caps){
+  return ['channel_inbox','long_poll','channel_membership_required','signed_messages'].filter(k=>caps[k]!==true)
+}
 export async function preflight(handle,signal,prior){
   check(approved.has(handle)&&handle.networkMode!=='offline_only','production_not_authorized')
   check(!checking.has(handle),'preflight_busy')
@@ -101,10 +109,10 @@ export async function preflight(handle,signal,prior){
     if(prior!==undefined)assertLegacyTransition(m,handle.anchor,m,h,prior)
     storage?.store(watermark)
     if(bound)admitted.set(m,mode)
-    const capabilities=Object.freeze({channel_membership_required:h.capabilities.channel_membership_required===true,direct_application:h.capabilities.direct_application===true,private_channels:h.capabilities.private_channels===true,channel_management:h.capabilities.channel_management===true,identity_succession:h.capabilities.identity_succession===true})
-    const inbox=h.capabilities.channel_inbox===true
+    const capabilities=Object.freeze(Object.fromEntries(publicFlags.map(k=>[k,h.capabilities[k]===true])))
+    const inbox=capabilities.channel_inbox
     if(inbox)check(Number.isSafeInteger(h.inbox_latest)&&h.inbox_latest>=0,'inbox_rollback')
-    return {mode,watermark,capabilities:{...capabilities,...(h.capabilities.channel_decision_cas===true?{channel_decision_cas:true}:{}),...(inbox?{channel_inbox:true}:{}),...(h.capabilities.channel_lifecycle===true?{channel_lifecycle:true}:{})},...(inbox?{inbox_latest:h.inbox_latest}:{}),writable:false,automaticResume:false}
+    return {mode,watermark,capabilities,...(inbox?{inbox_latest:h.inbox_latest}:{}),writable:false,automaticResume:false}
   }finally{checking.delete(handle)}
 }
 // A baseline for explicit new reads only. Never write to a subscription or infer ACK continuity.

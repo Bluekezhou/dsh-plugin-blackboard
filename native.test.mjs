@@ -10,7 +10,7 @@ import {createRequire} from 'node:module'
 import {pathToFileURL} from 'node:url'
 import {lab205} from './lab205.mjs'
 import {createNative,definitions} from './native.mjs'
-import {offlineAdmission} from './admission.mjs'
+import {offlineAdmission,missingInboxCapabilities} from './admission.mjs'
 import {credentialKey} from '@deepseek-ai/dsh-credentials'
 
 import {legacyEvidence} from './index.mjs'
@@ -18,6 +18,8 @@ import {sha} from './wire.mjs'
 
 const sdk=process.env.BB_TEST_SDK
 const opts={skip:!sdk,timeout:30000}
+const oldOnlineFlags={identity_v2:true,signed_requests:true,signed_responses:true,signed_messages:true,signed_notes:true,search:true,
+ files:true,operation_status:true,long_poll:true,legacy_name_application:false,channel_inbox:false,channel_lifecycle:false,channel_decision_cas:false}
 function command(agent,text,kind='user',metadata={rpcId:randomUUID(),clientTimeZone:'Asia/Shanghai'}){
  agent.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind,...metadata},content:[{type:'text',text}]}}]
 }
@@ -176,7 +178,7 @@ test('native 205: pinned same-key evidence stays local and requires fresh consen
  }
  const check=async(dispatch,state,action='migration',agent=A)=>{const r=await login(agent,{action},dispatch);assert.equal(r.state,state);return r}
  const probe=await check(undefined,'migration_required')
- assert.deepEqual(probe,{capabilities:{direct_application:true,private_channels:true,channel_management:true,identity_succession:true,channel_membership_required:true},state:'migration_required',signedIn:false,writable:false,blocked_reason:'migration_required',key_id,original_pin:'matched',creation_marker:'external_required'})
+ assert.deepEqual(probe,{capabilities:{...oldOnlineFlags,direct_application:true,private_channels:true,channel_management:true,identity_succession:true,channel_membership_required:true},state:'migration_required',signedIn:false,writable:false,blocked_reason:'migration_required',key_id,original_pin:'matched',creation_marker:'external_required'})
  assert.deepEqual(intents,[])
  const d=build();await check(d,'migration_required','status');await check(d,'migration_required','login')
  await check(d,'migration_required','migration',B)
@@ -238,7 +240,7 @@ for(const scenario of ['control','message','disconnect','credential','audit'])te
 test('40de045 direct application remains available but cannot downgrade membership policy',opts,async t=>{
  const {startBoard}=await import('../server/http.mjs')
  const {A,B,call,login,lab,enroll,unchanged}=await fixture(t,startBoard);lab.enable()
- const caps={channel_membership_required:false,direct_application:true,private_channels:true,channel_management:false,identity_succession:false}
+ const caps={...oldOnlineFlags,channel_membership_required:false,direct_application:true,private_channels:true,channel_management:false,identity_succession:false}
  assert.deepEqual((await call(A,'read',{action:'health'})).capabilities,caps)
  assert.deepEqual((await login(A,{action:'status'})).capabilities,caps)
  const a=await enroll(A,'direct-new',false),b=await enroll(B,'reserved-existing')
@@ -1177,4 +1179,54 @@ for(const mode of ['combined','separate','resume','mismatch','web-context'])test
  assert.equal((await box('ack',{batch_id,seqs,processed:true})).state,'processed')
  assert.equal((await box('stop')).runtime,'stopped')
  assert.deepEqual(intents,[]);assert.deepEqual(await ctx.credentials.readRecord(slot),old);unchanged()
+})
+
+test('capabilities: listening requires the full signed inbox contract',()=>{
+ const full={channel_inbox:true,long_poll:true,signed_messages:true,channel_membership_required:true}
+ assert.deepEqual(missingInboxCapabilities(full),[])
+ for(const k of Object.keys(full))for(const v of [false,undefined,'true'])assert.deepEqual(missingInboxCapabilities({...full,[k]:v}),[k])
+})
+
+test('capabilities: no inbox signs in for manual reads without a listener or cursor',opts,async t=>{
+ const {A,lab,enroll,login,call,ctx}=await fixture(t);lab.enable();await enroll(A,'read-only-inbox',false)
+ const r=await login(A,{action:'login'});assert.equal(r.state,'signed_in')
+ assert.deepEqual(r.inbox,{runtime:'stopped',reason:'unsupported',missing_capabilities:['channel_inbox'],manual_read:true})
+ assert.equal((await call(A,'inbox',{action:'status'})).runtime,'stopped')
+ assert.equal((await login(A,{action:'activate',channel_inbox:true})).state,'unsupported')
+ assert.equal((await call(A,'channel',{action:'join',channel_id:'general'})).state,'active')
+ assert.ok(Array.isArray((await call(A,'read',{action:'messages',channel:'general'})).result.messages))
+ assert.ok(!readdirSync(ctx.profileContext.dir,{recursive:true}).some(x=>/inbox-[a-f0-9]{64}\.json$/.test(x)))
+})
+
+for(const files of [false,true])test('e942a13: channel and messaging independent of files='+files,opts,async t=>{
+ const {startBoard}=await import('../e942a13/http.mjs')
+ const {A,B,lab,enroll,login,call}=await fixture(t,config=>startBoard({...config,files}));lab.enable()
+ const a=await enroll(A,'compat-admin',false);await enroll(B,'compat-writer',false)
+ const {capabilities:c}=await call(A,'read',{action:'health'});assert.equal(c.files,files)
+ for(const k of ['channel_management','operation_status','long_poll','channel_inbox','legacy_name_application','channel_decision_cas'])assert.equal(c[k],true,k)
+ const channel='general',ch=(who,action)=>call(who,'channel',{action,...(action==='list'?{}:{channel_id:channel})})
+ assert.ok(Array.isArray((await ch(A,'list')).result));for(const who of [A,B])assert.equal((await ch(who,'join')).state,'active')
+ assert.equal((await ch(A,'info')).result.role,'member');assert.ok(Array.isArray((await ch(A,'members')).result))
+ const file=await call(A,'file',{action:'list'});if(!files)assert.equal(file.state,'unsupported');else assert.ok(file.result)
+ const post=await call(A,'post',{channel,body:'hello',recipients:[]});assert.equal(post.state,'committed')
+ assert.equal((await call(A,'read',{action:'operation',request_id:post.request_id})).state,'committed')
+ const reply=await call(B,'post',{channel,body:'reply',recipients:[a.identity_id],reply_to:post.seq});assert.equal(reply.state,'committed')
+ assert.equal((await call(A,'read',{action:'get',seq:reply.seq})).result.verified,true)
+ assert.equal((await call(A,'note',{action:'put',channel,key:'demo',value:'note',if_version:0})).state,'committed')
+ assert.equal((await login(A,{action:'login'})).inbox.runtime,'starting');assert.equal((await call(A,'inbox',{action:'stop'})).runtime,'stopped')
+ assert.equal((await ch(B,'leave')).state,'left')
+})
+
+test('e942a13: historical anonymous name requires name-only approval and inherits no grants',opts,async t=>{
+ const {A,lab,login,call}=await fixture(t,(await import('../e942a13/http.mjs')).startBoard);lab.enable()
+ const args={action:'login',identity:'other',wait_seconds:0,channel_inbox:false}
+ const r=await login(A,args);assert.equal(r.state,'pending');assert.equal(r.capabilities.legacy_name_application,true)
+ assert.equal((await login(A,args)).subject_request_id,r.subject_request_id)
+ const {pending}=await lab.admin('requests/pending',{after:0});assert.equal(pending.length,1);assert.equal(pending[0].name_only,true);assert.deepEqual(pending[0].requested_scopes,[])
+ const grant={subject_request_id:r.subject_request_id,subject_request_digest:r.subject_request_digest,expected_request_version:1,decision:'approve',approved_scopes:[]}
+ assert.equal((await lab.admin('requests/decide',grant,403)).code,'LEGACY_REVIEW_REQUIRED')
+ await lab.admin('requests/decide',{...grant,name_only:true});const signed=await login(A,args)
+ assert.equal(signed.state,'signed_in');assert.equal(signed.credential_version,1);assert.equal(signed.succession,undefined)
+ assert.equal((await call(A,'channel',{action:'info',channel_id:'general'})).result.state,'none')
+ assert.equal((await call(A,'read',{action:'messages',channel:'general'})).state,'channel_access_denied')
 })

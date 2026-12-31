@@ -4,7 +4,7 @@ import {credentialKey} from '@deepseek-ai/dsh-credentials'
 import {createPrivateKey,createPublicKey,generateKeyPairSync,randomUUID} from 'node:crypto'
 import {lstatSync,realpathSync} from 'node:fs'
 import {scopeInfo,isScopeGrant} from './scope.mjs'
-import {preflight,batchBoundary} from './admission.mjs'
+import {preflight,batchBoundary,missingInboxCapabilities} from './admission.mjs'
 import {inboxPlan} from './aggregate.mjs'
 import {identityClient} from './client.mjs'
 import {activate,activeBinding,checkMigrationSnapshot} from './activation.mjs'
@@ -220,7 +220,7 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
       if(!['login','activate'].includes(action)||r.write_state!=='ready')return present(r)
       let inbox
       if(channel_inbox){
-        check(health.capabilities.channel_inbox===true&&health.capabilities.channel_membership_required===true,'unsupported')
+        check(missingInboxCapabilities(health.capabilities).length===0,'unsupported')
         inbox=inboxPlan(dir,m,scope,r,public_key,health.inbox_latest)
       }
       const approved=await activate({binding,trusted:m,client,public_key,inbox,migration:record.legacy&&!local?r:undefined});guard()
