@@ -7,10 +7,25 @@ import {check,sha,positive,uuid,parseBytes,publicKey,decode} from './wire.mjs'
 import {bindScope,scopeInfo} from './scope.mjs'
 import {activeBinding} from './activation.mjs'
 import {eventDelivery} from './event-delivery.mjs'
-import {onlineClient} from './online.mjs'
+import {onlineClient,InboxWaitLimit} from './online.mjs'
 import {transient} from './background.mjs'
 
 const nat=n=>Number.isSafeInteger(n)&&n>=0
+const stages=new Set(['health','identity','poll','page','checkpoint','event','message','delivery','session'])
+const errors=new Set(['revoked','frozen','inbox_rollback','invalid_event','delivery_uncertain','changed_snapshot',
+  'audit_rollback','log_rollback','cursor_rollback','stale_health','unsupported','trust_changed','migration_required',
+  'stale_response','invalid_response_signature','response_parameters','digest_or_type_mismatch','receipt_mismatch',
+  'health_unavailable','current_mismatch','membership_policy_required','inbox_read_failed','event_unavailable',
+  'invalid_checkpoint','checkpoint_mismatch','invalid_delivery','invalid_author_proof','batch_collision','session_changed'])
+// Only fixed local codes can leave the listener. Never include exception text or paths.
+export function inboxFailure(stage,e,retries){
+  const failure_stage=stages.has(stage)?stage:'unknown'
+  const limit=stage==='poll'&&e instanceof InboxWaitLimit
+  const network=['health','identity','poll','event','message'].includes(stage)&&transient(e)
+  const failure_code=limit?'wait_limit':network?'transport_error':errors.has(e?.message)?e.message:
+    stage==='checkpoint'?'checkpoint_failed':'verification_failed'
+  return {failure_stage,failure_code,retry:(limit||network)&&retries<6}
+}
 const domain=(m,scope,r)=>sha(JSON.stringify(['bb-channel-inbox-v1',m.origin,m.server_key_id,m.board_id,m.migration_id,m.migration_epoch,m.log_generation,scope,r.identity_id,r.credential_version,r.key_id]),'hex')
 const bytes=row=>Buffer.from(JSON.stringify(['bb-event-progress-v1',row]))
 function storage(dir,m,scope,r,public_key){
@@ -64,11 +79,15 @@ export function aggregate(ctx,{dir,trusted:m,lifetime,accounts}){
     const commit=next=>{disk.save(next,privateKey,live);row=next}
     if(!row)commit({id:disk.id,next:local.inbox_since,latest:local.inbox_since,batches:[],invalidated:[]})
     const cancel=why=>{if(!signal.aborted){reason=why;ctrl.abort()}}
-    const open=()=>onlineClient({trusted:m,binding:host,local,privateKey,dir})
-    const stream=open(),delivery=eventDelivery(ctx,agent,host),resolved=new Map()
+    let stage='session',lastSuccess=null,failure=null
+    const mark=value=>{stage=value}
+    const diagnostics=()=>({last_success_cursor:lastSuccess?.cursor??null,last_success_at:lastSuccess?.at??null,
+      ...(failure??{}),retry_count:retries})
+    const open=onInboxStage=>onlineClient({trusted:m,binding:host,local,privateKey,dir,onInboxStage})
+    const stream=open(mark),delivery=eventDelivery(ctx,agent,host),resolved=new Map()
     const batch=x=>({...x,signal})
     const serial=async fn=>{const result=lock.then(()=>{check(live(),'session_changed');return fn()});lock=result.catch(()=>{});return result}
-    const describe=()=>({runtime,reason,next:row.next,latest:row.latest,invalidated:row.invalidated.slice(),batches:row.batches.map(x=>({batch_id:x.id,seqs:x.refs.map(r=>r.seq),progress:delivery.progress(batch(x))}))})
+    const describe=()=>({runtime,reason,...diagnostics(),next:row.next,latest:row.latest,invalidated:row.invalidated.slice(),batches:row.batches.map(x=>({batch_id:x.id,seqs:x.refs.map(r=>r.seq),progress:delivery.progress(batch(x))}))})
     async function readBatch(x,api){
       const list=[]
       for(const ref of x.refs){check(live(),'session_changed');list.push(await api.inboxItem(ref))}
@@ -82,9 +101,11 @@ export function aggregate(ctx,{dir,trusted:m,lifetime,accounts}){
     }
     async function dispatchPending(){
       for(const x of row.batches){
+        mark('delivery')
         if(delivery.progress(batch(x))!=='absent')continue
-        const items=await readBatch(x,open())
-        if(items.every(i=>i.invalidated)){discard(x,items);continue}
+        mark('event');const items=await readBatch(x,open(mark))
+        if(items.every(i=>i.invalidated)){mark('checkpoint');discard(x,items);continue}
+        mark('delivery')
         check(live()&&await delivery.deliver(batch(x)),'delivery_uncertain')
       }
     }
@@ -136,24 +157,28 @@ export function aggregate(ctx,{dir,trusted:m,lifetime,accounts}){
       try{
         while(live()){
           try{
-            await serial(dispatchPending)
+            mark('session');await serial(dispatchPending)
             if(row.batches.length>=32){runtime='backpressure';await delay(1000,null,{signal});continue}
             runtime='listening';const from=row.next,page=await stream.inboxPage(from,30)
             await serial(async()=>{
               check(page.latest>=row.latest&&row.next===from,'inbox_rollback')
               const batches=page.refs.length?[...row.batches,{id:randomUUID(),refs:page.refs}]:row.batches
+              mark('checkpoint')
               if(page.next!==from||page.latest!==row.latest)commit({...row,batches,next:page.next,latest:page.latest})
-            });retries=0
+              lastSuccess={cursor:row.next,at:new Date().toISOString()}
+            });retries=0;failure=null
           }catch(e){
             if(signal.aborted)break
-            if(!transient(e)||retries>=6)throw e
+            const {retry,...details}=inboxFailure(stage,e,retries)
+            failure={...details,failed_at:new Date().toISOString()}
+            if(!retry)throw e
             runtime='backoff';await delay(Math.min(30000,1000*2**retries++),null,{signal})
           }
         }
-      }catch(e){if(!signal.aborted)reason=['revoked','frozen','inbox_rollback','invalid_event','delivery_uncertain','changed_snapshot'].includes(e.message)?e.message:'verification_failed'}
+      }catch{if(!signal.aborted)reason=failure?.failure_code??'verification_failed'}
       finally{
         cancel(reason??'session_changed');await lock;release?.();running.delete(b.scope)
-        ended.set(b.scope,{runtime:reason==='stopped'?'stopped':'paused',reason:reason??'unloaded',pending:row.batches.length})
+        ended.set(b.scope,{runtime:reason==='stopped'?'stopped':'paused',reason:reason??'unloaded',pending:row.batches.length,next:row.next,latest:row.latest,...diagnostics()})
       }
     }
     if(agent.ctx?.effect)release=agent.ctx.effect(()=>()=>cancel('session_changed'))

@@ -13,8 +13,12 @@ const clock=()=>performance.now()
 export function directTurn(ctx,agent){
   const session=agent.session,start=ctx.agents.turnBoundaryOf?.(session)?.openTurnStartSeq
   if(start==null||!session.snapshotEvents)return false
-  // Host context snapshots are metadata, never authority. Keep every other source.
-  const inputs=session.snapshotEvents(start).filter(e=>e.type==='user/message'&&e.data.source?.kind!=='runtime-context')
+  // Match host source metadata, never the text of a reminder. Neither grants authority.
+  const inputs=session.snapshotEvents(start).filter(e=>{
+    if(e.type!=='user/message')return false
+    const source=e.data.source
+    return source?.kind!=='runtime-context'&&!(source?.kind==='auto-memory'&&source.form==='recall')
+  })
   return inputs.length>0&&inputs.every(e=>e.data.source?.kind==='user')
 }
 export function leases(ctx,{trusted,dir,lifetime,accounts}){

@@ -156,13 +156,13 @@ export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business){
   async function authorize(input){
     if(!guard()||pending.has(agent))deny()
     const display=project(input,seeded)
-    // A business check is not a browser receipt. The gateway still verifies each signed request.
-    const ordinary=['prepare','create','note','file'].includes(display.operation)||
-      (display.operation==='activate'&&!display.succession&&display.credential_version===1)||
-      (display.operation==='channel'&&!['archive','restore'].includes(display.action))
-    const serverOnly=ordinary&&typeof business==='function'
-    if(serverOnly&&!business(display))deny('direct_request_required')
-    const review=display.operation!=='message'&&!serverOnly
+    // project() rejects unknown operations. Native business actions use the live
+    // turn policy; low-level callers without it still need a browser receipt.
+    const sensitive=['save','migration','succession','propose','consent'].includes(display.operation)||
+      (display.operation==='activate'&&(display.succession||display.credential_version!==1))
+    const checkBusiness=display.operation!=='message'&&!sensitive&&typeof business==='function'
+    if(checkBusiness&&!business(display))deny('direct_request_required')
+    const review=display.operation!=='message'&&!checkBusiness
     if(review&&typeof bridge?.confirm!=='function')deny()
     const ttl=display.operation==='consent'?Math.min(lifetimeMs,Date.parse(display.expires_at)-Date.now()):lifetimeMs
     if(ttl<=0)deny('expired')
@@ -192,7 +192,7 @@ export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business){
     pending.add(agent)
     request.addEventListener('abort',finish,{once:true})
     try{
-      if(!review)return issue(request,()=>current()&&(!serverOnly||business(display)))
+      if(!review)return issue(request,()=>current()&&(!checkBusiness||business(display)))
       const interrupted=Promise.withResolvers()
       request.addEventListener('abort',()=>interrupted.resolve(null),{once:true})
       const decision=Promise.resolve(bridge.confirm(agent,callId,intent,request,current))
@@ -216,7 +216,7 @@ export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business){
 // Keep signal mutable for the Host's cancellation machinery. The intent is deeply frozen.
 function freezeGrant(intent,signal,guard,consume,finish){return Object.freeze({...intent,signal,guard,consume,finish})}
 
-// A host-only, bounded delegation. The original Web decision is consumed once.
+// A host-only, bounded delegation. The original scoped grant is consumed once.
 // Only a single direct message can be derived; all other writes still use authorize().
 export function delegateMessages(grant,host,limit){
   if(!isScopeGrant(grant)||grant.operation!=='permit'||!host.guard()||!grant.consume()||!grant.guard())deny()

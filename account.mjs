@@ -150,7 +150,7 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
   async function run(binding,args){
     const {action='status',identity,channel_inbox,wait_seconds,...extra}=args
     check(wait_seconds===undefined||(action==='login'&&Number.isInteger(wait_seconds)&&wait_seconds>=0&&wait_seconds<=600),'invalid_arguments')
-    check(channel_inbox===undefined||(action==='activate'&&channel_inbox===true),'invalid_arguments')
+    check(channel_inbox===undefined||(action==='activate'&&channel_inbox===true)||(action==='login'&&typeof channel_inbox==='boolean'),'invalid_arguments')
     check(!Object.keys(extra).length&&['status','prepare','submit','succession','activate','login','migration'].includes(action)&&
       (identity===undefined||(['prepare','login'].includes(action)&&validName(identity)))&&(action!=='prepare'||identity!==undefined),'invalid_arguments')
     const b=begin(binding),{scope,signal,guard}=b

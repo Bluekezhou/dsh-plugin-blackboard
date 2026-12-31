@@ -90,7 +90,9 @@ export function checkProof(m,kind,item,entry){
   check(verify(null,Buffer.from(base),publicKey(entry.public_key,key_id),decode(p.signature,64)),'invalid_author_proof')
   return {record:item,verified:true,untrusted:true}
 }
-export function onlineClient({trusted,binding,local,privateKey,dir}){
+// Only instantiated for a verified inbox poll response, never from arbitrary error text.
+export class InboxWaitLimit extends Error {constructor(){super('wait_limit')}}
+export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}){
   const m=assertHistoryManifest(manifest(trusted)),s=Object.freeze({...local}),scope=binding.scope
   check(activeBinding(local)&&s.scope===scope&&s.approved===true&&uuid(s.identity_id)&&positive(s.credential_version)&&positive(s.identity_version)&&positive(s.auth_seq)&&label(s.name),'local_confirmation_required')
   for(const k of ['origin','server_key_id','migration_id','migration_epoch','board_id','log_generation'])check(s[k]===m[k],'migration_required')
@@ -100,6 +102,7 @@ export function onlineClient({trusted,binding,local,privateKey,dir}){
   let floor=m.latest??0,audit=m.auth_seq??0,blocked=false,version=s.identity_version,issued=0,accepted=0
   let inboxFloor=0
   async function preflight(kind,long=false){
+    onInboxStage?.('health')
     live();check(!blocked,'revoked')
     const order=++issued
     const {status,value}=await exchange(m,{method:'GET',headers:{'bb-challenge':token()},target:'/health',body:Buffer.alloc(0)},binding.signal);live()
@@ -114,6 +117,7 @@ export function onlineClient({trusted,binding,local,privateKey,dir}){
       inboxFloor=value.inbox_latest
     }
     const limits=kind==='file'?checkedLimits(m,value):undefined
+    onInboxStage?.('identity')
     const me=await send(prepare(m,s.key_id,'current',{},s));live();check(order===accepted,'stale_health')
     check(me.status===200&&me.value.name===s.name&&me.value.public_key===s.public_key&&me.value.credential_status==='active'&&positive(me.value.identity_version)&&me.value.identity_version>=version&&positive(me.value.auth_seq)&&me.value.auth_seq>=s.auth_seq,'current_mismatch')
     version=me.value.identity_version
@@ -129,7 +133,10 @@ export function onlineClient({trusted,binding,local,privateKey,dir}){
     if([routes.read,routes.inboxRead,routes.inboxGet].includes(q.target)){
       if(res.status===503&&res.value?.code==='BOARD_FROZEN')throw Error('frozen')
       if(res.status===409&&res.value?.code==='CURSOR_ROLLBACK')throw Error('cursor_rollback')
-      if(res.status===429&&res.value?.code==='TOO_MANY_WAITERS')throw Error('wait_limit')
+      if(res.status===429&&res.value?.code==='TOO_MANY_WAITERS'){
+        if(q.target===routes.inboxRead)throw new InboxWaitLimit()
+        throw Error('wait_limit')
+      }
     }
     return res
   }
@@ -376,18 +383,23 @@ export function onlineClient({trusted,binding,local,privateKey,dir}){
   async function inboxPage(since,wait=30){
     check(nat(since)&&nat(wait)&&wait<=45,'invalid_arguments')
     await preflight('inboxRead',wait>0)
+    onInboxStage?.('poll')
     check(since<=inboxFloor,'inbox_rollback')
     const {status,value}=await send(prepare(m,s.key_id,'inboxRead',{since,limit:8,wait},s))
     check(status===200,'inbox_read_failed')
+    onInboxStage?.('page')
     const page=checkedPage(value,s.identity_id,since,inboxFloor)
     inboxFloor=page.latest;return page
   }
   async function inboxItem(ref){
     check(positive(ref.seq),'invalid_arguments')
     await preflight('inboxGet')
+    onInboxStage?.('event')
     check(inboxFloor>=ref.seq,'inbox_rollback')
     const {status,value}=await send(prepare(m,s.key_id,'inboxGet',{seq:ref.seq},s))
-    return recheckEvent({status,value},ref,s.identity_id,seq=>read('get',{seq}))
+    return recheckEvent({status,value},ref,s.identity_id,seq=>{
+      onInboxStage?.('message');return read('get',{seq})
+    })
   }
   async function permitSnapshot(channel,recipients){
     const me=await preflight('message')

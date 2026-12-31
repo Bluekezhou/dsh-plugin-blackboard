@@ -542,12 +542,10 @@ test('lease: blackboard wake cannot create a standing permission or background j
 
 test('lease: wrong filter, no owner, role change and short durations cannot expand authorization',opts,async t=>{
  const {A,B,auth,permit,bridge,call,b,lab,login,sub,bg}=await members(t)
- const original=bridge.confirm;bridge.confirm=async()=>null
- assert.equal((await auth('permit',permit)).state,'owner_proof_unavailable')
+ let prompts=0;bridge.confirm=async()=>{prompts++;return null}
  assert.equal((await call(A,'subscribe',bg)).state,'invalid_arguments')
- bridge.confirm=original
  assert.equal((await auth('permit',{...permit,duration_seconds:1})).state,'invalid_arguments')
- const p=await auth('permit',permit),channel='general';assert.equal(p.state,'authorized')
+ const p=await auth('permit',permit),channel='general';assert.equal(p.state,'authorized');assert.equal(prompts,0)
  const other=await login(B,{action:'status'})
  await lab.admin('channels/remove',{channel_id:channel,identity_id:b.identity_id,credential_version:1,expected_identity_version:other.identity_version})
  assert.equal((await call(A,'post',{channel,recipients:[b.identity_id],permit_id:p.permit_id,body:'stopped'})).state,'recipient_unavailable')
@@ -729,10 +727,12 @@ for(const scenario of ['revoked','normal','interrupted'])test('compat: old batch
  assert.equal((await box('legacy_status',{batch_id:held.batch_id})).channel,channel)
  assert.equal((await box('legacy_resolve',{batch_id:fresh.batch_id})).state,'unknown_reference')
  const message=await box('legacy_resolve',{batch_id:held.batch_id});assert.equal(message.items[0].body,'legacy-only');assert.equal(message.source,'legacy')
- const original=bridge.confirm;bridge.confirm=async()=>null
- assert.equal((await box('legacy_ack',ack)).state,'owner_proof_unavailable');bridge.confirm=original
+ let prompts=0;bridge.confirm=async()=>{prompts++;return null}
+ const user=A.session.snapshotEvents;A.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind:'blackboard'}}}]
+ assert.equal((await box('legacy_ack',ack)).state,'direct_request_required');A.session.snapshotEvents=user
+ assert.equal((await box('legacy_ack',{...ack,seqs:[past.seq+1]})).state,'invalid_ack')
  assert.deepEqual((await box('legacy_status',filter)).seqs,[past.seq]);assert.equal((await box('status')).batches.length,1)
- assert.equal((await box('legacy_ack',ack)).state,'processed');assert.equal((await box('legacy_status',filter)).state,'no_pending')
+ assert.equal((await box('legacy_ack',ack)).state,'processed');assert.equal(prompts,0);assert.equal((await box('legacy_status',filter)).state,'no_pending')
  assert.equal((await box('status')).batches[0].batch_id,fresh.batch_id)
  const resolved=await box('resolve',{batch_id:fresh.batch_id});assert.equal(resolved.source,'channel_inbox');assert.deepEqual(resolved.items.map(i=>i.body),['new-only'])
  assert.equal((await box('ack',{batch_id:fresh.batch_id,seqs:fresh.seqs,processed:true})).state,'processed')
@@ -757,17 +757,18 @@ test('lifecycle: exact revision, membership, permission invalidation, soft delet
  const original=bridge.confirm;let shown
  bridge.confirm=async(...args)=>{shown=args[2];return original(...args)}
  const archived=await ch(A,'archive');assert.equal(archived.lifecycle,'archived',JSON.stringify(archived));assert.equal(archived.lifecycle_version,1)
- assert.equal(shown.change.expected_lifecycle_version,0)
+ assert.equal(shown,undefined);assert.equal(intents.length,n)
  assert.equal((await call(A,'read',{action:'operation',request_id:archived.request_id})).lifecycle_version,1)
  assert.equal((await info()).lifecycle,'archived');assert.equal((await ch(A,'archive')).state,'stale_version')
  assert.equal((await call(B,'read',{action:'get',seq:post.seq})).result.verified,true)
  assert.equal((await send()).state,'channel_archived')
  assert.equal((await ch(A,'update',{description:'no'})).code,'CHANNEL_ARCHIVED')
- assert.equal((await ch(A,'restore')).lifecycle_version,2);assert.equal(shown.change.expected_lifecycle_version,1)
+ assert.equal((await ch(A,'restore')).lifecycle_version,2);assert.equal(shown,undefined);assert.equal(intents.length,n)
  assert.equal((await send({permit_id:permit.permit_id})).state,'authorization_changed')
  assert.equal((await send()).state,'committed')
- bridge.confirm=async(...args)=>{const reply=await original(...args);await admin('archive',2);await admin('restore',3);return reply}
- assert.equal((await ch(A,'archive')).state,'stale_version');bridge.confirm=original
+ await admin('archive',2)
+ assert.equal((await ch(B,'restore')).state,'channel_access_denied');await admin('restore',3)
+ assert.equal((await ch(A,'restore')).state,'stale_version');assert.equal(shown,undefined);bridge.confirm=original
  assert.equal((await info()).lifecycle_version,4);await admin('delete',4)
  assert.equal((await ch(A,'info')).state,'channel_not_found');assert.equal((await ch(A,'restore')).state,'channel_not_found')
  assert.equal((await call(A,'read',{action:'get',seq:post.seq})).state,'read_denied')
@@ -801,7 +802,7 @@ test('server policy: no Web confirmation for ordinary identity, signed writes or
  const app=await login(A,{action:'submit'},denied);assert.equal(app.state,'pending')
  assert.equal((await login(A,{action:'activate'},denied)).state,'pending')
  await lab.admin('requests/decide',{subject_request_id:app.subject_request_id,subject_request_digest:app.subject_request_digest,expected_request_version:1,decision:'approve',approved_scopes:[]})
- assert.equal((await login(A,{action:'login'},denied)).state,'signed_in')
+ assert.equal((await login(A,{action:'login',channel_inbox:false},denied)).state,'signed_in')
  assert.equal((await login(A,{action:'activate'})).state,'signed_in')
  const b=await enroll(B,'applicant',false),channel='project',ch=(a,action,x={})=>call(a,'channel',{action,channel_id:channel,...x})
  assert.equal((await ch(A,'create',{visibility:'private'})).state,'committed')
@@ -819,7 +820,11 @@ test('server policy: no Web confirmation for ordinary identity, signed writes or
  assert.equal((await ch(A,'pending')).result.length,1)
  assert.equal((await ch(A,'approve',{...target,role:'viewer'})).channel_state,'active')
  assert.equal((await ch(B,'info')).result.role,'viewer');assert.deepEqual(intents,[])
- assert.equal((await call(A,'channel',{action:'archive',channel_id:channel},denied)).state,'owner_proof_unavailable')
+ source('blackboard');assert.equal((await ch(A,'archive')).state,'direct_request_required')
+ source('session-link');assert.equal((await ch(A,'archive')).state,'direct_request_required')
+ source('user');assert.equal((await call(A,'channel',{action:'archive',channel_id:channel},denied)).lifecycle,'archived')
+ source('blackboard');assert.equal((await call(A,'channel',{action:'restore',channel_id:channel},denied)).state,'direct_request_required')
+ source('user');assert.equal((await call(A,'channel',{action:'restore',channel_id:channel},denied)).lifecycle,'active');assert.deepEqual(intents,[])
  assert.equal((await login(A,{action:'activate',channel_inbox:true},denied)).state,'signed_in');await call(A,'inbox',{action:'stop'},denied)
 })
 
@@ -909,6 +914,7 @@ for(const decision of ['approve','reject','timeout'])test('one-call login: '+dec
  const decide=decision=>lab.admin('requests/decide',{subject_request_id:row.request_id,subject_request_digest:row.request_digest,expected_request_version:1,decision,approved_scopes:[]})
  if(decision!=='timeout')await decide(decision)
  const r=await running;assert.deepEqual(intents,[]);assert.equal(r.signedIn,decision==='approve',JSON.stringify(r))
+ assert.equal(r.inbox?.runtime,decision==='approve'?'starting':undefined)
  if(decision==='timeout'){
    assert.equal(r.state,'pending');assert.equal(r.wait_timed_out,true);assert.equal(r.subject_request_id,row.request_id);assert.ok(performance.now()-start>=900)
    const again=await login(A,{...args,wait_seconds:0},denied);assert.equal(again.subject_request_id,row.request_id);assert.equal((await pending()).pending.length,1)
@@ -1034,4 +1040,53 @@ test('inbox origin: direct start and resume without prompts, no wake or mixed pe
    source('blackboard');assert.equal((await start()).state,'direct_request_required')
  }
  assert.deepEqual(intents,[])
+})
+
+test('default inbox: login starts once, stop persists until login, sign-in only and no event activation',opts,async t=>{
+ const {A,B,lab,call,enroll,login,intents}=await fixture(t,(await import('../fixed-cas/http.mjs')).startBoard);lab.enable()
+ const a=await enroll(A,'login-watch',false);await enroll(B,'login-sender',false)
+ for(const who of [A,B])await call(who,'channel',{action:'join',channel_id:'general'})
+ const box=action=>call(A,'inbox',{action}),signIn=x=>login(A,{action:'login',...x})
+ let wakes=0;A.steer=m=>{wakes++;A.inject(m);A.session.ownEvents().push({type:'user/message',data:A.inbox.nextStep.shift()})}
+ const recall={kind:'auto-memory',form:'recall'},user={kind:'user'}
+ const sources=(...list)=>{A.session.snapshotEvents=()=>list.map(source=>({type:'user/message',data:{source}}))}
+ for(const list of [[recall],[recall,user,{kind:'blackboard'}],[user,{kind:'session-link'}],[user,{kind:'auto-memory',form:'address-reminder'}]]){
+   sources(...list);assert.equal((await signIn()).state,'direct_request_required')
+ }
+ sources(recall,user,{kind:'runtime-context'})
+ assert.equal((await signIn({channel_inbox:false})).state,'signed_in');assert.equal((await box('status')).runtime,'stopped')
+ const first=await signIn();assert.equal(first.inbox.runtime,'starting');assert.equal(first.inbox.last_success_at,null)
+ assert.equal((await signIn()).state,'signed_in');assert.equal((await box('stop')).runtime,'stopped')
+ await login(A,{action:'status'});assert.equal((await box('status')).runtime,'stopped')
+ assert.equal((await call(B,'post',{channel:'general',body:'offline',recipients:[a.identity_id]})).state,'committed')
+ assert.equal((await signIn()).inbox.next,first.inbox.next)
+ const end=performance.now()+4000;let s
+ do{await delay(20);s=await box('status')}while(!wakes&&performance.now()<end)
+ assert.equal(wakes,1);assert.equal(s.batches.length,1);assert.equal(s.last_success_cursor,s.next);assert.ok(Date.parse(s.last_success_at));assert.ok(s.next>first.inbox.next)
+ assert.equal((await signIn()).inbox.batches[0].batch_id,s.batches[0].batch_id);assert.equal(wakes,1);assert.deepEqual(intents,[]);await box('stop')
+})
+
+test('inbox diagnostics: fixed codes, no raw text and bounded network or signed capacity retries',async()=>{
+ const {inboxFailure}=await import('./aggregate.mjs'),{InboxWaitLimit}=await import('./online.mjs')
+ for(const e of [new InboxWaitLimit(),Object.assign(Error('private'),{code:'ECONNRESET'})]){
+   assert.equal(inboxFailure('poll',e,5).retry,true);assert.equal(inboxFailure('poll',e,6).retry,false)
+   assert.equal(inboxFailure('checkpoint',e,0).retry,false)
+ }
+ for(const m of ['invalid_response_signature','inbox_rollback','audit_rollback','revoked','frozen','checkpoint_mismatch'])assert.deepEqual(inboxFailure('page',Error(m),0),{failure_stage:'page',failure_code:m,retry:false})
+ assert.equal(inboxFailure('poll',Error('wait_limit'),0).retry,false)
+ assert.deepEqual(inboxFailure('private/path',Error('sensitive message'),0),{failure_stage:'unknown',failure_code:'verification_failed',retry:false})
+})
+
+test('inbox diagnostics: failed checkpoint does not advance or dispatch',opts,async t=>{
+ const {A,B,lab,call,enroll,login,ctx}=await fixture(t,(await import('../fixed-cas/http.mjs')).startBoard);lab.enable()
+ const a=await enroll(A,'checkpoint',false);await enroll(B,'checkpoint-sender',false)
+ for(const who of [A,B])await call(who,'channel',{action:'join',channel_id:'general'})
+ const start=await login(A,{action:'login'});const before=start.inbox.next
+ const file=readdirSync(ctx.profileContext.dir,{recursive:true}).find(f=>/inbox-[a-f0-9]{64}\.json$/.test(f));assert.ok(file)
+ const path=join(ctx.profileContext.dir,file),saved=readFileSync(path);writeFileSync(path+'.new','private-value',{flag:'wx',mode:0o600})
+ assert.equal((await call(B,'post',{channel:'general',body:'private-message',recipients:[a.identity_id]})).state,'committed')
+ let s;const end=performance.now()+3000
+ do{await delay(25);s=await call(A,'inbox',{action:'status'})}while(s.runtime!=='paused'&&performance.now()<end)
+ assert.equal(s.runtime,'paused');assert.equal(s.failure_stage,'checkpoint');assert.equal(s.failure_code,'checkpoint_failed');assert.ok(Date.parse(s.failed_at));assert.equal(s.last_success_cursor,null)
+ assert.equal(s.next,before);assert.equal(s.pending,0);assert.deepEqual(readFileSync(path),saved);assert.deepEqual(A.inbox.nextStep,[]);assert.doesNotMatch(JSON.stringify(s),/private|inbox-|EEXIST|\.new/)
 })
