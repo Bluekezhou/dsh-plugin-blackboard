@@ -82,10 +82,15 @@ export function createNative(ctx,{admission,bridge,lifetime,legacyProvider}){
     const users=agent.session.snapshotEvents(start).filter(e=>e.type==='user/message'&&e.data.source?.kind==='user')
     if(users.length!==1)return null
     const {source,content}=users[0].data
-    if(Object.keys(source).length!==1||!Array.isArray(content)||content.length!==1||content[0].type!=='text'||typeof content[0].text!=='string')return null
+    // DSH Web includes an RPC id and optionally a time zone on owner prompts.
+    // A principal denotes a non-owner; do not trust unknown source extensions.
+    if('principal' in source||Object.keys(source).some(k=>!['kind','rpcId','clientTimeZone'].includes(k)))return null
+    if('rpcId' in source&&(typeof source.rpcId!=='string'||!source.rpcId.trim()))return null
+    if('clientTimeZone' in source&&(!source.rpcId||typeof source.clientTimeZone!=='string'||!source.clientTimeZone.trim()))return null
+    if(!Array.isArray(content)||content.length!==1||content[0].type!=='text'||typeof content[0].text!=='string')return null
     const text=content[0].text.trim()
     if(text.length>240||/[\r\n]/.test(text))return null
-    return {start,text}
+    return {start,text,rpcId:source.rpcId}
   }
   function requested(text,operation,target,inbox){
     const verbs={save:'保存|下载并保存',migration:'迁移|激活迁移|启用迁移',succession:'申请异常接替|申请接替|申请接管',activate:'启用接替|激活接替|启用接管|激活接管'}
@@ -115,7 +120,7 @@ export function createNative(ctx,{admission,bridge,lifetime,legacyProvider}){
     const precise=d=>{
       if(!owner)return false
       const now=ownerCommand(agent)
-      if(!now||now.start!==owner.start||now.text!==owner.text)return false
+      if(!now||now.start!==owner.start||now.rpcId!==owner.rpcId||now.text!==owner.text)return false
       if(d.operation==='save')return name==='blackboard_file'&&args.action==='save'&&args.id===d.file_id&&requested(owner.text,'save',d.file_id,false)
       const action=d.operation==='migration'&&args.action==='activate'?'activate':d.operation
       return name==='blackboard_login'&&args.action===action&&requested(owner.text,d.operation,d.name,d.channel_inbox===true)

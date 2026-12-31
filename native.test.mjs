@@ -18,8 +18,8 @@ import {sha} from './wire.mjs'
 
 const sdk=process.env.BB_TEST_SDK
 const opts={skip:!sdk,timeout:30000}
-function command(agent,text,kind='user'){
- agent.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind},content:[{type:'text',text}]}}]
+function command(agent,text,kind='user',metadata={rpcId:randomUUID(),clientTimeZone:'Asia/Shanghai'}){
+ agent.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind,...metadata},content:[{type:'text',text}]}}]
 }
 // First current snapshot and two rechecks, then authorization snapshot and its
 // two rechecks. Inject a mutation before the last, post-authorization snapshot.
@@ -400,7 +400,11 @@ for(const inherit_files of [true,false])test('succession: explicit new key and o
  assert.equal((await login(B,{action:'login'})).state,'prepared')
  command(B,'申请接替黑板身份 '+identity,'blackboard');assert.equal((await login(B,{action:'succession'},denied)).state,'direct_request_required')
  command(B,'普通登录 '+identity);assert.equal((await login(B,{action:'succession'},denied)).state,'explicit_target_required')
- command(B,'申请接替黑板身份 '+identity)
+ for(const metadata of [{rpcId:randomUUID(),principal:'peer'},{rpcId:randomUUID(),extra:true},{rpcId:42},{rpcId:''},{clientTimeZone:'UTC'},{rpcId:randomUUID(),clientTimeZone:7}]){
+   command(B,'申请接替黑板身份 '+identity,'user',metadata)
+   assert.equal((await login(B,{action:'succession'},denied)).state,'explicit_target_required')
+ }
+ command(B,'申请接替黑板身份 '+identity,'user',inherit_files?{rpcId:randomUUID()}:{})
  let shown;const confirm=bridge.confirm;bridge.confirm=async(...args)=>{shown=args[2];return confirm(...args)}
  const request=await login(B,{action:'succession'});assert.equal(request.state,'pending',JSON.stringify(request));assert.equal(shown,undefined);assert.equal(request.key_id,fresh.key_id)
  assert.equal((await login(B,{action:'submit'})).state,'query_original_only')
