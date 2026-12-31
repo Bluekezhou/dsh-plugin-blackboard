@@ -132,7 +132,7 @@ function trustFields(m){
 }
 export const isScopeGrant=grant=>issued.has(grant)&&grant.guard()
 
-export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business){
+export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business,precise){
   const {agent,callId,rootCallId,signal:caller}=exec
   const profile=ctx.profileContext?.dir,session=agent?.session,h=session?.header,id=agent?.id,cut=session?.inheritedEventCount
   if(!text(profile,4096)||!text(id)||!h||!text(callId)||callId!==rootCallId||
@@ -162,7 +162,11 @@ export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business){
       (display.operation==='activate'&&(display.succession||display.credential_version!==1))
     const checkBusiness=display.operation!=='message'&&!sensitive&&typeof business==='function'
     if(checkBusiness&&!business(display))deny('direct_request_required')
-    const review=display.operation!=='message'&&!checkBusiness
+    // Ordinary handoff consent/proposal and non-succession rotations still need review.
+    const localRequest=typeof precise==='function'&&(['save','migration','succession'].includes(display.operation)||
+      (display.operation==='activate'&&display.succession===true))
+    if(localRequest&&!precise(display))deny('explicit_target_required')
+    const review=display.operation!=='message'&&!checkBusiness&&!localRequest
     if(review&&typeof bridge?.confirm!=='function')deny()
     const ttl=display.operation==='consent'?Math.min(lifetimeMs,Date.parse(display.expires_at)-Date.now()):lifetimeMs
     if(ttl<=0)deny('expired')
@@ -192,7 +196,7 @@ export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business){
     pending.add(agent)
     request.addEventListener('abort',finish,{once:true})
     try{
-      if(!review)return issue(request,()=>current()&&(!checkBusiness||business(display)))
+      if(!review)return issue(request,()=>current()&&(!checkBusiness||business(display))&&(!localRequest||precise(display)))
       const interrupted=Promise.withResolvers()
       request.addEventListener('abort',()=>interrupted.resolve(null),{once:true})
       const decision=Promise.resolve(bridge.confirm(agent,callId,intent,request,current))

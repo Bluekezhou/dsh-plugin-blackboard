@@ -121,5 +121,12 @@ export async function exchange(m,q,signal,{blob,download}={}){
   })
   deadline.throwIfAborted()
   if(download&&res.status===200){check(res.body.length===download.size&&sha(res.body,'hex')===download.sha256,'download_mismatch');return {status:200,bytes:res.body}}
-  return verifyResponse(m,q,res)
+  const checked=verifyResponse(m,q,res)
+  // Private, minimal signed terminal receipt; never pass headers or payloads to tools.
+  if(q.target===routes.create&&checked.status===409&&checked.value.code==='NAME_UNAVAILABLE'){
+    const fields=['signature-input','signature','content-type','content-digest','bb-request-digest']
+    checked.refusal={observed:Math.floor(Date.now()/1000),challenge:q.headers['bb-challenge'],
+      body:res.body.toString('base64url'),headers:Object.fromEntries(fields.map(k=>[k,res.headers[k]]))}
+  }
+  return checked
 }

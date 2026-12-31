@@ -17,7 +17,7 @@ const pkg='dsh-plugin-blackboard'
 const validName=x=>typeof x==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(x)
 const trust=['origin','board_id','server_key_id','migration_id','migration_epoch','log_generation']
 const outcome=(state,rest={})=>({state,writable:false,signedIn:false,blocked_reason:state,...rest})
-const safe=new Set(['direct_request_required','invalid_arguments','ineligible','session_changed','binding_changed','identity_mismatch','already_prepared','owner_proof_unavailable','invalid_intent','migration_required','invalid_local_binding','assignment_mismatch','mapping_not_found','mapping_mismatch','proof_mismatch','scope_or_version_mismatch','unsupported','frozen','read_only','trust_changed','revoked','unconfigured','query_original_only','local_confirmation_required','log_rollback','audit_rollback','not_active','busy','production_not_authorized','changed_snapshot','current_mismatch','credential_inactive','migration_mismatch','audit_watermark_rollback','log_watermark_rollback','cutover_binding_mismatch','owner_declined_or_expired','outcome_unknown'])
+const safe=new Set(['explicit_target_required','direct_request_required','invalid_arguments','ineligible','session_changed','binding_changed','identity_mismatch','already_prepared','owner_proof_unavailable','invalid_intent','migration_required','invalid_local_binding','assignment_mismatch','mapping_not_found','mapping_mismatch','proof_mismatch','scope_or_version_mismatch','unsupported','frozen','read_only','trust_changed','revoked','unconfigured','query_original_only','local_confirmation_required','log_rollback','audit_rollback','not_active','busy','production_not_authorized','changed_snapshot','current_mismatch','credential_inactive','migration_mismatch','audit_watermark_rollback','log_watermark_rollback','cutover_binding_mismatch','owner_declined_or_expired','outcome_unknown'])
 const present=(r,state=r.state)=>{
   const out=outcome(state)
   for(const k of ['name','key_id','identity_id','identity_version','credential_version','credential_status','auth_seq','subject_request_id','subject_request_digest','succession','inherit_files','predecessor_key_id','predecessor_credential_version','remote_state','expires_at','request_version','write_state','code'])if(r[k]!==undefined)out[k]=r[k]
@@ -147,7 +147,7 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
     }
     return {scope,agent,session,stamp,guard,signal,load,prepare,confirmed}
   }
-  async function run(binding,args){
+  async function run(binding,args,precise){
     const {action='status',identity,channel_inbox,wait_seconds,...extra}=args
     check(wait_seconds===undefined||(action==='login'&&Number.isInteger(wait_seconds)&&wait_seconds>=0&&wait_seconds<=600),'invalid_arguments')
     check(channel_inbox===undefined||(action==='activate'&&channel_inbox===true)||(action==='login'&&typeof channel_inbox==='boolean'),'invalid_arguments')
@@ -180,7 +180,11 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
         check(!b.confirmed(),'already_prepared')
         check(!record.legacy,'migration_required')
         if(health.mode!=='ready')return outcome(health.mode)
-        const r=await client.create(name,[],action==='succession'?'succession':'create');guard();return {...present(r),origin:m.origin}
+        const recheck=async()=>{
+          const current=await b.load(action);guard()
+          check(!b.confirmed()&&current&&!current.legacy&&current.name===name&&current.key_id===key_id&&current.public_key===public_key,'binding_changed')
+        }
+        const r=await client.create(name,[],action==='succession'?'succession':'create',action==='succession'?recheck:undefined);guard();return {...present(r),origin:m.origin}
       }
       if(!record.legacy){
         let status=await client.status(signal);guard()
@@ -199,7 +203,7 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
         if(status.write_state!=='ready')return outcome(status.write_state,{name,key_id})
       }
       const checkKey=async()=>{
-        if(action!=='login'||record.legacy)return
+        if(!['login','activate'].includes(action)||record.legacy)return
         const fresh=await b.load(action);guard()
         check(fresh&&!fresh.legacy&&fresh.name===name&&fresh.key_id===key_id&&fresh.public_key===public_key,'binding_changed')
       }
@@ -209,6 +213,7 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
       const local=b.confirmed()
       if(local&&!channel_inbox){check(local.key_id===key_id&&local.identity_id===r.identity_id&&local.credential_version===r.credential_version,'binding_changed');return present(r,'signed_in')}
       if(record.legacy&&action==='migration'&&r.write_state==='ready'){
+        if(precise)check(precise({operation:'migration',name}),'explicit_target_required')
         reviewed.set(b.agent,{session:b.session,stamp:b.stamp,keyId:key_id,snapshot:r,until:performance.now()+300000})
       }
       if(r.succession&&action!=='activate')return present(r)
@@ -225,8 +230,8 @@ export function createAccounts(ctx,admission,lifetime,dir,legacyProvider){
       return present(r,'signed_in')
     }finally{busy.delete(scope)}
   }
-  async function login(binding,args={}){
-    try{return await run(binding,args)}catch(e){
+  async function login(binding,args={},precise){
+    try{return await run(binding,args,precise)}catch(e){
       if(['binding_changed','credential_inactive','invalid_local_binding','session_changed'].includes(e.message))active.delete(binding?.scope)
       return outcome(safe.has(e.message)?e.message:'unavailable')
     }

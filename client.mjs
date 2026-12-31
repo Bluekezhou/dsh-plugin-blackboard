@@ -1,6 +1,6 @@
 // Isolated protocol adapter only. No DSH registration, no authorizer, no key sourcing.
 import {sign,verify} from 'node:crypto'
-import {check,manifest,sha,decode,token,publicKey,exchange,prepare,uuid,positive,routes} from './wire.mjs'
+import {check,manifest,sha,decode,token,publicKey,exchange,prepare,uuid,positive,routes,verifyResponse} from './wire.mjs'
 import {readFileSync,writeFileSync,renameSync,realpathSync,lstatSync} from 'node:fs'
 import {join} from 'node:path'
 import {isScopeGrant} from './scope.mjs'
@@ -41,6 +41,23 @@ export function identityClient({trusted,scope,dir,public_key,privateKey,binding}
     const expected=sha(JSON.stringify(['bb-operation-v2',m.origin,m.board_id,m.migration_id,m.migration_epoch,null,key_id,0,record.request_id,'POST',routes.create,sha(original)]))
     check(record.body===original&&expected===record.request_digest,'binding_changed')
   }
+  // A local status string or a missing remote request is not a signed refusal.
+  // The candidate key attests the scope and time at which wire verified the response.
+  const attest=(q,receipt)=>Buffer.from(JSON.stringify(['bb-declined-create-v1',bind,q.echo.request_digest,receipt]))
+  function declinedCreate(name){
+    if(record.phase!=='blocked'||record.kind!=='create'||record.name!==name||record.code!=='NAME_UNAVAILABLE'||
+       !record.refusal||record.assigned||record.inheritance||record.auth_seq!==undefined||record.request_version!==undefined||
+       !Array.isArray(record.requested_scopes)||record.requested_scopes.length)return false
+    try{
+      const q=prepare(m,key_id,'create',{kind:'create',name,public_key,requested_scopes:[],policy_version:1},undefined,record.request_id)
+      const {receipt,signature}=record.refusal
+      if(q.body.toString()!==record.body||!verify(null,attest(q,receipt),pub,decode(signature,64))||!positive(receipt.observed))return false
+      q.headers['bb-challenge']=receipt.challenge
+      // Historical evidence only: not current authority, never replay the request.
+      const v=verifyResponse(m,q,{status:409,headers:receipt.headers,body:Buffer.from(receipt.body,'base64url')},receipt.observed)
+      return v.value.code==='NAME_UNAVAILABLE'
+    }catch{return false}
+  }
   function save(delta){
     live()
     const next={...record,...delta},bytes=JSON.stringify(next)
@@ -78,12 +95,13 @@ export function identityClient({trusted,scope,dir,public_key,privateKey,binding}
       const mode=await query(signal)
       return summary(mode==='ready'?'discovered':mode,mode,{blocked_reason:mode==='ready'?'identity_only':mode,board_id:m.board_id,migration_id:m.migration_id,migration_epoch:m.migration_epoch,log_generation:m.log_generation,latest:floor,key_id})
     }),
-    create:guard(async (name,requested_scopes=[],kind='create')=>{
+    create:guard(async (name,requested_scopes=[],kind='create',recheck)=>{
       check(kind==='create'||(kind==='succession'&&Array.isArray(requested_scopes)&&!requested_scopes.length),'invalid_arguments')
       check(validName(name),'invalid_name')
       const canRetry=(record.kind??'create')===kind&&record.name===name&&((record.phase==='not_reserved'&&record.code==='RESERVATION_REQUIRED')||
         (record.phase==='rate_limited'&&record.code==='RATE_LIMITED'))
-      check(!record.request_id||canRetry,'query_original_only')
+      const afterRefusal=!!record.request_id&&kind==='succession'&&declinedCreate(name)
+      check(!record.request_id||canRetry||afterRefusal,'query_original_only')
       check(binding?.scope===scope&&binding.guard()&&Array.isArray(requested_scopes),'owner_proof_unavailable')
       requested_scopes=structuredClone(requested_scopes)
       const mode=await query(binding.signal);check(binding.guard(),'owner_proof_unavailable')
@@ -98,10 +116,11 @@ export function identityClient({trusted,scope,dir,public_key,privateKey,binding}
       const again=await query(grant.signal)
       if(again!=='ready')return summary(again,again)
       check(kind==='succession'?successions:directAtReview===direct,'changed_snapshot')
+      if(recheck)await recheck()
       check(live()&&grant.consume?.()===true&&live(),'owner_proof_unavailable')
-      save({kind,name,requested_scopes,request_id:q.echo.request_id,request_digest:q.echo.request_digest,body:q.body.toString(),phase:'submitting',code:undefined,...(canRetry?{previous_declined:record.request_id}:{})})
+      save({kind,name,requested_scopes,request_id:q.echo.request_id,request_digest:q.echo.request_digest,body:q.body.toString(),phase:'submitting',code:undefined,refusal:undefined,...(canRetry||afterRefusal?{previous_declined:record.request_id}:{})})
       try {
-        check(live(),'owner_proof_unavailable');const {status,value:v}=await post(q,grant.signal);check(live(),'owner_proof_unavailable')
+        check(live(),'owner_proof_unavailable');const {status,value:v,refusal:receipt}=await post(q,grant.signal);check(live(),'owner_proof_unavailable')
         if(status!==202){
           const code=error(status,v)
           if(status===429&&code==='RATE_LIMITED'){
@@ -110,7 +129,9 @@ export function identityClient({trusted,scope,dir,public_key,privateKey,binding}
           if(status===403&&code==='RESERVATION_REQUIRED'){
             save({phase:'not_reserved',code});return summary('prepared',mode,{code,...target()})
           }
-          save({phase:'blocked',code});return summary(code==='BOARD_FROZEN'?'frozen':'blocked',code==='BOARD_FROZEN'?'frozen':mode,{code,...target()})
+          const refusal=kind==='create'&&code==='NAME_UNAVAILABLE'&&receipt?
+            {receipt,signature:sign(null,attest(q,receipt),privateKey).toString('base64url')}:undefined
+          save({phase:'blocked',code,refusal});return summary(code==='BOARD_FROZEN'?'frozen':'blocked',code==='BOARD_FROZEN'?'frozen':mode,{code,...target()})
         }
         check(v.state==='pending'&&(kind!=='succession'||v.request_version===1)&&positive(v.request_version)&&typeof v.expires_at==='string'&&new Date(v.expires_at).toISOString()===v.expires_at)
         save({phase:'pending',request_version:v.request_version})
