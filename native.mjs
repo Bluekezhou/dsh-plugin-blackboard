@@ -9,7 +9,7 @@ import {subscription} from './subscription.mjs'
 import {inboxDelivery} from './inbox.mjs'
 import {localActions} from './local-actions.mjs'
 import {aggregate} from './aggregate.mjs'
-import {leases,directTurn} from './leases.mjs'
+import {leases,directTurn,ownerTurn} from './leases.mjs'
 import {uuid} from './wire.mjs'
 import {check,sha,parseBytes} from './wire.mjs'
 
@@ -77,11 +77,9 @@ export function createNative(ctx,{admission,bridge,lifetime,legacyProvider}){
   // No tool argument, prior message or notification can stand in for an exact
   // current owner request. Reject ambiguous or compound requests without side effects.
   function ownerCommand(agent){
-    const start=ctx.agents.turnBoundaryOf?.(agent.session)?.openTurnStartSeq
-    if(start==null||!directTurn(ctx,agent))return null
-    const users=agent.session.snapshotEvents(start).filter(e=>e.type==='user/message'&&e.data.source?.kind==='user')
-    if(users.length!==1)return null
-    const {source,content}=users[0].data
+    const turn=ownerTurn(ctx,agent)
+    if(turn?.users.length!==1)return null
+    const {start,users}=turn,{source,content}=users[0]
     // DSH Web includes an RPC id and optionally a time zone on owner prompts.
     // A principal denotes a non-owner; do not trust unknown source extensions.
     if('principal' in source||Object.keys(source).some(k=>!['kind','rpcId','clientTimeZone'].includes(k)))return null

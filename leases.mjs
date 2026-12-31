@@ -10,17 +10,33 @@ import {check,sha,uuid} from './wire.mjs'
 
 const key=(scope,channel,broadcast)=>JSON.stringify([scope,channel,broadcast])
 const clock=()=>performance.now()
-export function directTurn(ctx,agent){
-  const session=agent.session,start=ctx.agents.turnBoundaryOf?.(session)?.openTurnStartSeq
-  if(start==null||!session.snapshotEvents)return false
-  // Match host source metadata, never the text of a reminder. Neither grants authority.
-  const inputs=session.snapshotEvents(start).filter(e=>{
-    if(e.type!=='user/message')return false
-    const source=e.data.source
-    return source?.kind!=='runtime-context'&&!(source?.kind==='auto-memory'&&source.form==='recall')
-  })
-  return inputs.length>0&&inputs.every(e=>e.data.source?.kind==='user')
+// Only known host metadata is neutral. A snapshot label or reminder text alone
+// is not enough: peer messages, schedules and unknown sources still block writes.
+function auxiliary(source){
+  switch(source.kind){
+    case 'runtime-context':return source.form===undefined||source.form==='snapshot'
+    case 'auto-memory':return source.form==='recall'
+    case 'skill-catalog':return source.form==='catalog'&&Array.isArray(source.entries)
+    case 'time-context':case 'latest-reminder':
+      return source.form==='snapshot'&&Array.isArray(source.sections)&&source.sections.length===1&&
+        source.sections[0]?.name===source.kind&&typeof source.sections[0].text==='string'
+    default:return false
+  }
 }
+export function ownerTurn(ctx,agent){
+  const session=agent.session,start=ctx.agents.turnBoundaryOf?.(session)?.openTurnStartSeq
+  if(!Number.isSafeInteger(start)||start<0||!session.snapshotEvents)return null
+  const users=[]
+  for(const e of session.snapshotEvents(start)){
+    if(e.type!=='user/message')continue
+    const source=e.data?.source
+    if(!source||typeof source!=='object'||'principal' in source)return null
+    if(source.kind==='user')users.push(e.data)
+    else if(!auxiliary(source))return null
+  }
+  return users.length?{start,users}:null
+}
+export const directTurn=(ctx,agent)=>ownerTurn(ctx,agent)!==null
 export function leases(ctx,{trusted,dir,lifetime,accounts}){
   const feeds=new Map(),permits=new Map(),ended=new Map()
   const entries=()=>[...feeds.values(),...permits.values()]

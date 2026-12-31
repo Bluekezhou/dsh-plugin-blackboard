@@ -407,7 +407,7 @@ for(const inherit_files of [true,false])test('succession: explicit new key and o
  command(B,'普通登录 '+identity);assert.equal((await login(B,{action:'succession'},denied)).state,'explicit_target_required')
  for(const metadata of [{rpcId:randomUUID(),principal:'peer'},{rpcId:randomUUID(),extra:true},{rpcId:42},{rpcId:''},{clientTimeZone:'UTC'},{rpcId:randomUUID(),clientTimeZone:7}]){
    command(B,'申请接替黑板身份 '+identity,'user',metadata)
-   assert.equal((await login(B,{action:'succession'},denied)).state,'explicit_target_required')
+   assert.equal((await login(B,{action:'succession'},denied)).state,'principal' in metadata?'direct_request_required':'explicit_target_required')
  }
  command(B,'申请接替黑板身份 '+identity,'user',inherit_files?{rpcId:randomUUID()}:{})
  let shown;const confirm=bridge.confirm;bridge.confirm=async(...args)=>{shown=args[2];return confirm(...args)}
@@ -1124,7 +1124,7 @@ test('name collision: signed decline then explicit separate request only; no leg
  command(C,'启用接替黑板身份 '+identity);const current=await login(C,{action:'activate'},denied);assert.equal(current.identity_id,a.identity_id);assert.equal(current.credential_version,2);assert.equal(current.key_id,first.key_id);assert.deepEqual(intents,[])
 })
 
-for(const mode of ['combined','separate','resume','mismatch'])test('migration inbox: '+mode,opts,async t=>{
+for(const mode of ['combined','separate','resume','mismatch','web-context'])test('migration inbox: '+mode,opts,async t=>{
  const {A,B,ctx,login,call,build,check,unchanged,old,slot,name,intents,enroll}=await migrationActor(t,(await import('../fixed-cas/http.mjs')).startBoard)
  const d=build(),text='迁移黑板身份 '+name
  const activate=()=>login(A,{action:'activate',channel_inbox:true},d)
@@ -1137,7 +1137,24 @@ for(const mode of ['combined','separate','resume','mismatch'])test('migration in
    command(A,text+' 并开启监听','blackboard');await check(d,'direct_request_required');return
  }
  command(A,text+(mode==='separate'?'':mode==='resume'?' 并恢复监听':' 并开启监听'))
+ if(mode==='web-context'){
+   const user=A.session.snapshotEvents()[0]
+   const context=source=>({type:'user/message',data:{source,content:[{type:'text',text:'not an instruction'}]}})
+   const time=context({kind:'time-context',form:'snapshot',sections:[{name:'time-context',text:'clock'}]})
+   const helpers=[context({kind:'auto-memory',form:'recall'}),context({kind:'runtime-context',form:'snapshot'}),time]
+   A.session.snapshotEvents=()=>helpers
+   await check(d,'direct_request_required')
+   for(const source of [{kind:'blackboard'},{kind:'session-link'},{kind:'schedule'},{kind:'retry'},{kind:'unknown',form:'snapshot'},{kind:'time-context',form:'command'}]){
+     A.session.snapshotEvents=()=>[user,...helpers,context(source)]
+     await check(d,'direct_request_required')
+   }
+   A.session.snapshotEvents=()=>[helpers[0],user,...helpers.slice(1)]
+ }
  await check(d,'local_confirmation_required')
+ if(mode==='web-context'){
+   const events=A.session.snapshotEvents()
+   A.session.snapshotEvents=()=>[...events,{type:'user/message',data:{source:{kind:'skill-catalog',form:'catalog',entries:[]}}}]
+ }
  if(mode==='separate'){
    await check(d,'signed_in','activate');assert.equal((await box('status')).runtime,'stopped')
    command(A,'开启监听')
