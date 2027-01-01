@@ -12,7 +12,7 @@ import {transient} from './background.mjs'
 
 const nat=n=>Number.isSafeInteger(n)&&n>=0
 const stages=new Set(['health','identity','poll','page','checkpoint','event','message','delivery','session'])
-const errors=new Set(['revoked','frozen','inbox_rollback','invalid_event','delivery_uncertain','changed_snapshot',
+const errors=new Set(['preflight_required','preflight_busy','invalid_wire','key_mismatch','revoked','frozen','inbox_rollback','invalid_event','delivery_uncertain','changed_snapshot',
   'audit_rollback','log_rollback','cursor_rollback','stale_health','unsupported','trust_changed','migration_required',
   'stale_response','invalid_response_signature','response_parameters','digest_or_type_mismatch','receipt_mismatch',
   'health_unavailable','current_mismatch','membership_policy_required','inbox_read_failed','event_unavailable',

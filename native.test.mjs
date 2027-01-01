@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {setTimeout as delay} from 'node:timers/promises'
 import {join,dirname} from 'node:path'
-import {readFileSync,readdirSync,writeFileSync,chmodSync} from 'node:fs'
+import {readFileSync,readdirSync,writeFileSync,chmodSync,mkdirSync} from 'node:fs'
 import {createRequire} from 'node:module'
 import {pathToFileURL} from 'node:url'
 import {lab205} from './lab205.mjs'
@@ -1379,4 +1379,29 @@ test('persistence: cold SDK reopen restores only original session and excludes a
  assert.equal(result.signedIn,true,JSON.stringify(result));assert.equal(result.identity_id,a.identity_id)
  assert.equal((await call(agent,'inbox',{action:'status'},run)).runtime,'listening')
  await login(agent,{action:'logout'},run)
+})
+
+test('external upload: host mode does not grant upload policy or channel access',opts,async t=>{
+ const {A,B,lab,ctx,admission,life,enroll,call,login}=await fixture(t,(await import('../e4c4080/http.mjs')).startBoard);lab.enable()
+ const root=join(dirname(lab.dir),'workspace'),outside=join(dirname(lab.dir),'.cache','build')
+ mkdirSync(root);mkdirSync(outside,{recursive:true});const file_path=join(outside,'synthetic.bin')
+ const bytes=Buffer.alloc(9030176,42);writeFileSync(file_path,bytes)
+ const policy={sessionId:A.id,mode:'danger-full-access',workspaceRoot:root}
+ const working={host:()=>undefined,get:()=>root,ensure:async()=>root}
+ ctx.get=k=>k==='workingDirectory'?working:k==='sandboxPolicy'?{resolve:({session})=>{assert.equal(session,A.session);return policy}}:undefined
+ await enroll(A,'external-writer',false);await enroll(B,'external-reader',false)
+ const channel_id='general',audience={kind:'channel',channel_id}
+ const send=(via)=>call(A,'file',{action:'upload',file_path,audience},via)
+ assert.equal((await send()).state,'channel_write_denied')
+ for(const who of [A,B])await call(who,'channel',{action:'join',channel_id})
+ const enabled=createNative(ctx,{admission,lifetime:life.signal,allowAgentUpload:true})
+ assert.equal((await login(A,{action:'activate'},enabled)).state,'signed_in')
+ const owner=A.session.snapshotEvents;A.session.snapshotEvents=()=>[]
+ assert.equal((await send()).state,'direct_request_required')
+ policy.mode='workspace-write';assert.equal((await send(enabled)).state,'outside_workspace')
+ A.session.snapshotEvents=owner;policy.mode='danger-full-access'
+ const result=await send();assert.equal(result.state,'committed',JSON.stringify(result))
+ const {result:info}=await call(B,'file',{action:'info',id:result.id});assert.equal(info.verified,true)
+ assert.equal(info.record.meta.size,bytes.length);assert.equal(info.record.meta.sha256,sha(bytes,'hex'));assert.deepEqual(info.record.meta.audience,audience)
+ assert.ok(!JSON.stringify(info).includes(outside));assert.equal((await call(B,'file',{action:'list',channel_id})).result.items.length,1)
 })

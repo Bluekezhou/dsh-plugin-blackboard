@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-blackboard",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "DSH Blackboard v2 — signed collaboration, approval-aware login and unified inbox",
   "private": true,
   "type": "module",

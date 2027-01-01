@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash,randomUUID,generateKeyPairSync} from 'node:crypto'
-import {mkdtemp,rm,writeFile,truncate,symlink,link,realpath} from 'node:fs/promises'
+import {mkdir,mkdtemp,rm,writeFile,truncate,symlink,link,realpath} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createServer} from 'node:http'
@@ -46,7 +46,7 @@ test('source validation, encoding and workspace confinement',async t=>{
   await send({base64url:bytes.toString('base64url'),name:'a'},(kind,meta,b)=>assert.deepEqual(b,bytes))
   await assert.rejects(send({base64url:'a'.repeat(87383)}),/file_too_large/)
   await assert.rejects(send({file_path}),/file_not_found/)
-  await assert.rejects(send({file_path:'..'}),/file_access_denied/)
+  await assert.rejects(send({file_path:'..'}),/outside_workspace/)
   await assert.rejects(send({file_path:root}),/not_regular_file/)
   await writeFile(path,'abc');await symlink(path,path+'-link')
   await assert.rejects(send({file_path:path+'-link'}),/file_access_denied/)
@@ -79,4 +79,57 @@ test('signed quotas and streamed upload over loopback; reject unsigned response'
     await assert.rejects(exchange(trusted,frame,AbortSignal.timeout(60000),{blob:source}))
     assert.equal(size,length);assert.equal(digest,JSON.parse(frame.body).sha256)
   })
+})
+
+async function external(t){
+  const {root,working}=await fixture(t),other=(await fixture(t)).root
+  const id=randomUUID(),session={id},agent={id,session},exec={agent,signal:AbortSignal.timeout(10000)}
+  const policy={mode:'danger-full-access',workspaceRoot:root,sessionId:id}
+  const service={resolve(req){assert.deepEqual(Object.keys(req),['session']);assert.equal(req.session,session);return policy}}
+  const ctx={agents:new Map([[id,agent]]),profileContext:{dir:join(other,'profile')},get:key=>key==='sandboxPolicy'?service:undefined}
+  const dir=join(other,'.cache','build');await mkdir(dir,{recursive:true});const path=join(dir,'synthetic.bin')
+  await writeFile(path,Buffer.alloc(9030176,42))
+  const send=(file_path,write=assert.fail,extra={})=>upload({audience,file_path,...extra},working,exec,write,ctx)
+  return {agent,ctx,root,other,working,service,policy,path,send}
+}
+
+test('external: only standing full access permits canonical absolute source; target remains bound',async t=>{
+  const {root,ctx,service,policy,path,send}=await external(t)
+  const target={kind:'channel',channel_id:'general'}
+  const result=send(path,async(kind,meta,source)=>{
+    assert.equal(kind,'file');assert.deepEqual(meta,{name:'synthetic.bin',audience});assert.equal(source.length,9030176)
+    const digest=createHash('sha256');for await(const chunk of source)digest.update(chunk)
+    assert.equal(digest.digest('hex'),source.sha256);return 'done'
+  },{audience:target});target.channel_id='changed';assert.equal(await result,'done')
+  await assert.rejects(send(path,assert.fail,{mode:'danger-full-access'}),/invalid_arguments/)
+  await assert.rejects(send('../elsewhere'),/outside_workspace/)
+  await assert.rejects(send(root+'/../file'),/outside_workspace/)
+  for(const mode of ['workspace-write','read-only','unknown',undefined]){
+    policy.mode=mode;policy.additionalWritableRoots=[path];await assert.rejects(send(path),/outside_workspace/)
+  }
+  policy.mode='danger-full-access';policy.sessionId=randomUUID();await assert.rejects(send(path),/outside_workspace/)
+  service.resolve=()=>{throw Error('policy error')};await assert.rejects(send(path),/outside_workspace/)
+  ctx.get=()=>undefined;await assert.rejects(send(path),/outside_workspace/)
+  await writeFile(join(root,'local'),'ok');await send('local',(_,meta)=>assert.equal(meta.name,'local'))
+})
+
+test('external: protected locations, links, owners and special files are never streamed',async t=>{
+  const {path,other,send,ctx}=await external(t)
+  for(const name of ['.ssh/fake','.config/mock','.env','.git/config','profile/test','credentials.json','demo.pem','test.keystore','.cache/tokens.json']){
+    await assert.rejects(send(join(other,name)),/protected_file/)
+  }
+  await assert.rejects(send(other),/not_regular_file/)
+  await symlink(path,path+'-link');await assert.rejects(send(path+'-link'),/file_access_denied/)
+  await link(path,path+'-hard');await assert.rejects(send(path),/file_access_denied/)
+  ctx.agents.clear();await assert.rejects(send(path),/outside_workspace/)
+})
+
+test('external: policy revocation, workspace and session changes stop remaining chunks',async t=>{
+  for(const change of [x=>x.policy.mode='read-only',x=>x.ctx.get=()=>undefined,x=>x.policy.workspaceRoot=x.other,x=>x.agent.session={...x.agent.session},x=>x.working.get=()=>x.other]){
+    const x=await external(t);let count=0
+    await assert.rejects(x.send(x.path,async(_,meta,source)=>{
+      for await(const chunk of source){assert.ok(chunk.length);count++;change(x)}
+    }),/upload_policy_changed|session_changed/)
+    assert.equal(count,1)
+  }
 })

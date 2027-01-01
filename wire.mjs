@@ -1,11 +1,11 @@
 // No private endpoint is admitted from a plain manifest. The original, frozen
 // admission capability must survive all the way down to the HTTP request.
-import {boundState} from './admission.mjs'
+import {boundState,pendingProbe} from './admission.mjs'
 import {createHash,createPublicKey,verify,randomBytes,randomUUID} from 'node:crypto'
 import {isIPv4} from 'node:net'
 import {request} from 'node:http'
 import {pipeline} from 'node:stream/promises'
-import {isUpload} from './upload.mjs'
+import {isUpload,checkUpload} from './upload.mjs'
 export const check=(ok,reason='invalid_wire')=>{if(!ok)throw Error(reason)}
 export const sha=(bytes,encoding='base64url')=>createHash('sha256').update(bytes).digest(encoding)
 const digest=b=>'sha-256=:'+sha(b,'base64')+':'
@@ -92,6 +92,12 @@ export function parseBytes(body){
 export async function exchange(m,q,signal,{blob,download}={}){
   m=manifest(m)
   check(q.method==='GET'?q.target==='/health'||/^\/v2\/keys\/[\w-]{43}$/.test(q.target):q.method==='POST'&&Object.values(routes).includes(q.target))
+  // Health is the probe itself. Never block it on its own completion.
+  if(q.target!=='/health'){
+    let wait
+    while((wait=pendingProbe(m,signal)))await wait
+    signal.throwIfAborted()
+  }
   const mode=boundState(m)
   if(mode && q.target!=='/health'){
     check(mode!=='unverified','preflight_required')
@@ -103,6 +109,7 @@ export async function exchange(m,q,signal,{blob,download}={}){
   }
   check((q.target===routes.file)===(blob!==undefined)&&(q.target===routes.download)===(download!==undefined))
   const streaming=isUpload(blob)
+  if(streaming)checkUpload(blob)
   if(blob!==undefined){const meta=parseBytes(q.body);check((streaming||Buffer.isBuffer(blob))&&meta.size===blob.length&&meta.sha256===(streaming?blob.sha256:sha(blob,'hex'))&&q.headers['x-bb-file']===q.body.toString('base64url')&&q.headers['x-bb-file'].length<=8192&&q.headers['content-type']==='application/octet-stream')}
   const payload=blob??q.body
   const wait=[routes.read,routes.inboxRead].includes(q.target)?parseBytes(q.body).wait??0:0

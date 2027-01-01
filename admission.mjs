@@ -10,6 +10,23 @@ const names=['origin','board_id','migration_id','migration_epoch','log_generatio
 const approved=new WeakSet()
 const admitted=new WeakMap(),ledgers=new WeakMap(),checking=new WeakSet()
 export function boundState(m){return admitted.get(m)}
+// One bound manifest is shared by all sessions. Wait only for a live probe,
+// never for an unverified handle with no probe or for an entire long poll.
+const probes=new WeakMap()
+export function pendingProbe(m,signal){
+  const probe=probes.get(m)
+  if(!probe)return null
+  signal.throwIfAborted()
+  return new Promise((resolve,reject)=>{
+    const abort=()=>reject(signal.reason)
+    signal.addEventListener('abort',abort,{once:true})
+    probe.promise.then(ok=>{
+      signal.removeEventListener('abort',abort)
+      if(ok)resolve()
+      else reject(Error('preflight_required'))
+    })
+  })
+}
 const freeze=x=>{
   if(x&&typeof x==='object'){
     for(const item of Object.values(x))freeze(item)
@@ -94,10 +111,14 @@ export function missingInboxCapabilities(caps){
 }
 export async function preflight(handle,signal,prior){
   check(approved.has(handle)&&handle.networkMode!=='offline_only','production_not_authorized')
-  check(!checking.has(handle),'preflight_busy')
   const m=handle.trusted,storage=ledgers.get(handle),bound=handle.networkMode==='bound'
+  // Serialize independent probes, each with its own challenge and rollback floor.
+  while(bound&&probes.has(m))await pendingProbe(m,signal)
+  signal.throwIfAborted()
+  check(!checking.has(handle),'preflight_busy')
   checking.add(handle)
-  if(bound)admitted.set(m,'unverified')
+  const probe=bound?Promise.withResolvers():null
+  if(bound){probes.set(m,probe);admitted.set(m,'unverified')}
   try{
     signal.throwIfAborted()
     const saved=storage?.load()
@@ -107,13 +128,16 @@ export async function preflight(handle,signal,prior){
     const mode=inspectHealth(m,h,m.latest)
     const watermark=assertLegacyTransition(m,handle.anchor,m,h,saved)
     if(prior!==undefined)assertLegacyTransition(m,handle.anchor,m,h,prior)
-    storage?.store(watermark)
-    if(bound)admitted.set(m,mode)
     const capabilities=Object.freeze(Object.fromEntries(publicFlags.map(k=>[k,h.capabilities[k]===true])))
     const inbox=capabilities.channel_inbox
     if(inbox)check(Number.isSafeInteger(h.inbox_latest)&&h.inbox_latest>=0,'inbox_rollback')
+    storage?.store(watermark)
+    if(bound)admitted.set(m,mode)
     return {mode,watermark,capabilities,...(inbox?{inbox_latest:h.inbox_latest}:{}),writable:false,automaticResume:false}
-  }finally{checking.delete(handle)}
+  }finally{
+    checking.delete(handle)
+    if(bound){probes.delete(m);probe.resolve(boundState(m)!=='unverified')}
+  }
 }
 // A baseline for explicit new reads only. Never write to a subscription or infer ACK continuity.
 export function batchBoundary(handle){
