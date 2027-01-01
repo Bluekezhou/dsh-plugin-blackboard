@@ -4,6 +4,8 @@ import {boundState} from './admission.mjs'
 import {createHash,createPublicKey,verify,randomBytes,randomUUID} from 'node:crypto'
 import {isIPv4} from 'node:net'
 import {request} from 'node:http'
+import {pipeline} from 'node:stream/promises'
+import {isUpload} from './upload.mjs'
 export const check=(ok,reason='invalid_wire')=>{if(!ok)throw Error(reason)}
 export const sha=(bytes,encoding='base64url')=>createHash('sha256').update(bytes).digest(encoding)
 const digest=b=>'sha-256=:'+sha(b,'base64')+':'
@@ -100,11 +102,12 @@ export async function exchange(m,q,signal,{blob,download}={}){
     }
   }
   check((q.target===routes.file)===(blob!==undefined)&&(q.target===routes.download)===(download!==undefined))
-  if(blob!==undefined){const meta=parseBytes(q.body);check(Buffer.isBuffer(blob)&&meta.size===blob.length&&meta.sha256===sha(blob,'hex')&&q.headers['x-bb-file']===q.body.toString('base64url')&&q.headers['x-bb-file'].length<=8192&&q.headers['content-type']==='application/octet-stream')}
+  const streaming=isUpload(blob)
+  if(blob!==undefined){const meta=parseBytes(q.body);check((streaming||Buffer.isBuffer(blob))&&meta.size===blob.length&&meta.sha256===(streaming?blob.sha256:sha(blob,'hex'))&&q.headers['x-bb-file']===q.body.toString('base64url')&&q.headers['x-bb-file'].length<=8192&&q.headers['content-type']==='application/octet-stream')}
   const payload=blob??q.body
   const wait=[routes.read,routes.inboxRead].includes(q.target)?parseBytes(q.body).wait??0:0
   check(Number.isInteger(wait)&&wait>=0&&wait<=45,'invalid_wait')
-  const deadline=AbortSignal.any([signal,AbortSignal.timeout(10000+wait*1000)])
+  const deadline=AbortSignal.any([signal,AbortSignal.timeout(streaming||download?300000:10000+wait*1000)])
   const res=await new Promise((resolve,reject)=>{
     const req=request(m.origin+q.target,{agent:false,method:q.method,signal:deadline,headers:{...q.headers,'content-length':payload.length}},async r=>{
       try {
@@ -112,15 +115,29 @@ export async function exchange(m,q,signal,{blob,download}={}){
         for(const [k,values] of Object.entries(r.headersDistinct)){check(values.length===1);headers[k]=values[0]}
         const parts=[];let size=0
         const binary=download&&r.statusCode===200
-        if(binary)check(!headers['content-encoding']&&!headers['transfer-encoding']&&headers['content-length']===String(download.size)&&download.size<=16777216,'invalid_download')
-        for await(const chunk of r){size+=chunk.length;check(size<=(binary?download.size:16777216));parts.push(chunk)}
+        if(binary){
+          const {size:expected,sha256,onChunk}=download
+          check(!headers['content-encoding']&&!headers['transfer-encoding']&&headers['content-length']===String(expected)&&
+            Number.isSafeInteger(expected)&&expected>=0&&expected<=(onChunk?2**30:16777216),'invalid_download')
+          const hash=createHash('sha256')
+          for await(const chunk of r){
+            deadline.throwIfAborted();size+=chunk.length;check(size<=expected,'invalid_download');hash.update(chunk)
+            if(onChunk)await onChunk(chunk)
+            else parts.push(chunk)
+          }
+          check(r.complete&&!r.rawTrailers.length&&size===expected&&hash.digest('hex')===sha256,'download_mismatch')
+          return resolve(onChunk?{status:200,size,sha256}:{status:200,bytes:Buffer.concat(parts)})
+        }
+        for await(const chunk of r){size+=chunk.length;check(size<=16777216);parts.push(chunk)}
         check(r.complete&&!r.rawTrailers.length);resolve({status:r.statusCode,headers,body:Buffer.concat(parts)})
       }catch(e){r.destroy();reject(e)}
     })
-    req.on('error',reject);req.on('upgrade',(_,s)=>{s.destroy();reject(Error('upgrade_refused'))});req.end(payload)
+    req.on('error',reject);req.on('upgrade',(_,s)=>{s.destroy();reject(Error('upgrade_refused'))})
+    if(streaming) pipeline(blob,req,{signal:deadline}).catch(reject)
+    else req.end(payload)
   })
   deadline.throwIfAborted()
-  if(download&&res.status===200){check(res.body.length===download.size&&sha(res.body,'hex')===download.sha256,'download_mismatch');return {status:200,bytes:res.body}}
+  if(download&&res.status===200)return res
   const checked=verifyResponse(m,q,res)
   // Private, minimal signed terminal receipt; never pass headers or payloads to tools.
   if(q.target===routes.create&&checked.status===409&&checked.value.code==='NAME_UNAVAILABLE'){

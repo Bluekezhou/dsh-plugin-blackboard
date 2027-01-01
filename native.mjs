@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto'
+import {upload} from './upload.mjs'
 import {setTimeout as delay} from 'node:timers/promises'
 import {transient} from './background.mjs'
 import {mkdirSync,realpathSync,lstatSync,readFileSync,writeFileSync,renameSync} from 'node:fs'
@@ -33,12 +34,13 @@ export const definitions={
     action:choice('list','info','members','pending','create','update','archive','restore','invite','approve','reject','remove','role','join','leave'),channel_id:channel,
     mode:choice('open','approval'),visibility:choice('public','private','hidden'),description:{type:'string',maxLength:240},posting:choice('everyone','admins'),member_list:choice('everyone','members'),
     identity:channel,identity_id:str,credential_version:pos,application_id:str,role:choice('member','viewer','admin')},['action']),
-  blackboard_file:endpoint('List, inspect, verify in memory (download), or save a verified file to a private non-overwriting location only on a direct owner request naming the exact id (保存黑板文件 ID). Never save on a notification. Requires files and operation_status. Only personal or joined-channel uploads. Upload explicit bytes up to 64 KiB as base64url. No secrets or execution.',{action:choice('list','info','download','save','upload'),id:str,since:nat,channel_id:channel,name:str,base64url:{...str,maxLength:87382},audience:{type:'object',additionalProperties:true},...page},['action']),
+  blackboard_file:endpoint('List, inspect, verify (download), or privately save without overwrite only on direct owner request (保存黑板文件 ID). Never save on notification. Upload authorized files only. No secrets or execution.',{action:choice('list','info','download','save','upload'),id:str,since:nat,channel_id:channel,name:str,file_path:{...str,description:'Preferred upload: local Linux workspace file, up to 1 GiB subject to server quotas. Defaults name to basename.'},base64url:{...str,maxLength:87382,description:'Instead of file_path: explicit bytes up to 64 KiB; supply name.'},audience:{type:'object',additionalProperties:true,description:'{kind:"personal"} or {kind:"channel",channel_id:"..."} for a joined channel.'},...page},['action']),
 
 }
 const safe=new Set(('owner_proof_unavailable ineligible session_changed invalid_intent owner_declined_or_expired unavailable invalid_arguments migration_required binding_changed historical_only local_confirmation_required invalid_ack delivery_uncertain unsupported frozen read_only revoked unconfigured trust_changed audit_rollback log_rollback cursor_rollback watermark_rollback invalid_checkpoint manual_review changed_snapshot busy invalid_since not_started already_started file_too_large file_limits_mismatch inactive_author read_denied unknown_reference query_original_only identity_mismatch fresh_enrollment_required invalid_local_binding outcome_unknown unverified_outcome submission_failed').split(' '))
 for(const state of ['channel_not_found','channel_write_denied','channel_access_denied','preflight_busy','file_exists','invalid_file','unknown_author','unsafe_directory','worker_busy','delivery_unconfirmed','subscription_busy','watermark_rollback','audit_watermark_rollback','cursor_mismatch','session_changed','invalid_wait'])safe.add(state)
 for(const state of ['channel_required','membership_required','recipient_unavailable','ambiguous_recipient','duplicate_recipient','membership_policy_required','authorization_changed'])safe.add(state)
+for(const code of ['invalid_base64url','exactly_one_file_source_required','invalid_file_path','file_changed','not_regular_file','local_workspace_required','file_access_denied','file_read_failed','file_not_found'])safe.add(code)
 for(const code of ['direct_request_required','permit_mismatch','permit_not_found','quota_exhausted','send_rate_limited','duplicate_reply','processing_required'])safe.add(code)
 for(const state of ['channel_archived','stale_version','invalid_channel_result','batch_check_interrupted','application_evidence_required','explicit_target_required','not_pending','inbox_rollback','invalid_event','event_unavailable','inbox_conflict'])safe.add(state)
 const deny=state=>({state,writable:false,blocked_reason:state})
@@ -328,10 +330,9 @@ export function createNative(ctx,{admission,bridge,lifetime,legacyProvider}){
         if(action==='save'){exact(input,['id']);return await localActions({trusted:m,binding:b,local,dir,api}).save(input.id)}
         if(action==='list')return await read('fileList',{limit:20,...input,since:bound(input.since??m.legacy_bounds.latest_file,m.legacy_bounds.latest_file)})
         if(action==='info')return await read('info',input)
-        if(action==='download'){const {bytes}=await api.read('download',input);live();return {state:'verified_in_memory',size:bytes.length,sha256:sha(bytes,'hex')}}
-        const {base64url,...meta}=input;check(action==='upload'&&typeof base64url==='string'&&base64url.length<=87382,'invalid_arguments')
-        const bytes=Buffer.from(base64url,'base64url');check(bytes.toString('base64url')===base64url,'invalid_arguments')
-        return await api.write('file',meta,bytes)
+        if(action==='download'){const {size,sha256}=await api.read('download',input,()=>{});live();return {state:'verified_in_memory',size,sha256}}
+        check(action==='upload','invalid_arguments');check(direct,'direct_request_required')
+        return await upload(input,ctx.get?.('workingDirectory'),exec,api.write)
       }
       // Legacy notices carry channel, broadcast and batch_id. Never infer a filter or
       // import an old cursor. The old slot is derived from the current session only.

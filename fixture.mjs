@@ -3,8 +3,6 @@ import {generateKeyPairSync,randomUUID,randomBytes,sign} from 'node:crypto'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,readdirSync} from 'node:fs'
-import {startV2Server as legacyServer} from '../v205/v2-server.mjs'
-import {activateAdministrator} from '../v205/web-admin.mjs'
 import {fileFrame} from './files.mjs'
 import {identityClient} from './client.mjs'
 import {sha,prepare,exchange} from './wire.mjs'
@@ -15,7 +13,9 @@ import {proposalClient} from './proposal.mjs'
 import {consentClient} from './consent.mjs'
 export async function lab(t,online=false,handoff=false,limits){
   const prefix=join(realpathSync(tmpdir()),'dsh-v2-only-'),root=mkdtempSync(prefix),dataDir=join(root,'db'),adminDir=join(root,'admin'),dir=join(root,'adapter')
-  const startV2Server=online?(await import('../members/http.mjs')).startBoard:legacyServer
+  const adjacent=online&&process.env.BB_TEST_ADJACENT==='1'
+  const {activateAdministrator}=await import(adjacent?'../../agent-blackboard/web-admin.mjs':'../v205/web-admin.mjs')
+  const startV2Server=online?(await import(adjacent?'../../agent-blackboard/http.mjs':'../members/http.mjs')).startBoard:(await import('../v205/v2-server.mjs')).startV2Server
   let server,auth
   t.after(async()=>{await server?.close();assert.ok(realpathSync(root)===root&&root.startsWith(prefix));rmSync(root,{recursive:true})})
   for(const d of [adminDir,dir])mkdirSync(d,{mode:0o700})

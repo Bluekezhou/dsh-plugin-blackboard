@@ -1,5 +1,6 @@
 // Offline framing only. No network, private key, ACL decisions or file-system paths.
 import {verify} from 'node:crypto'
+import {isUpload} from './upload.mjs'
 import {check,decode,positive,publicKey,rebuild,sha,uuid} from './wire.mjs'
 
 const target='/v2/files/upload'
@@ -61,9 +62,10 @@ export function verifyFileEntity({size,sha256},bytes){
 // The caller persists `body` once for the operation. `entity` alone is the HTTP payload.
 export function fileFrame(input,bytes){
   exact(input,['name','audience','request_id'])
-  check(Buffer.isBuffer(bytes)&&text(input.name)&&uuid(input.request_id),'invalid_file_input')
-  const entity=Buffer.from(bytes)
-  const body=Buffer.from(JSON.stringify({name:input.name,size:entity.length,sha256:sha(entity,'hex'),audience:scope(input.audience),request_id:input.request_id}))
+  const stream=isUpload(bytes)
+  check((stream||Buffer.isBuffer(bytes))&&text(input.name)&&uuid(input.request_id),'invalid_file_input')
+  const entity=stream?bytes:Buffer.from(bytes)
+  const body=Buffer.from(JSON.stringify({name:input.name,size:entity.length,sha256:stream?entity.sha256:sha(entity,'hex'),audience:scope(input.audience),request_id:input.request_id}))
   parseMetadata(body)
   return {method:'POST',target,body,entity,headers:{'content-type':'application/octet-stream','content-length':String(entity.length),'x-bb-file':body.toString('base64url')}}
 }

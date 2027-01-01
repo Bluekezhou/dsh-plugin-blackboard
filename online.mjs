@@ -1,4 +1,5 @@
 import {checkedPage,recheckEvent} from './events.mjs'
+import {isUpload,maxFile} from './upload.mjs'
 // Isolated host-side adapter. No caller-chosen URL, session, key selector or retry.
 import {lifecycleAction,assertPendingApplication,validateChannel,channelIntent,managed,channelResult,channelReceipt,managementDenials,resolveTargets,targetLabel} from './channel-contract.mjs'
 import {verify,sign,randomUUID} from 'node:crypto'
@@ -29,9 +30,10 @@ export function checkNoteNamespace(key,enabled){
 }
 const channelErrors=new Map([['409:CHANNEL_ARCHIVED','channel_archived'],['403:CHANNEL_REQUIRED','channel_required'],['403:CHANNEL_WRITE_DENIED','channel_write_denied'],['404:CHANNEL_NOT_FOUND','channel_not_found'],['403:CHANNEL_ACCESS_DENIED','channel_access_denied']])
 const mutations=new Set(['message','note','channel','file'])
-const ceilings=Object.freeze({file_bytes:100*2**20,identity_bytes:2**30,total_bytes:5*2**30})
+const ceilings=Object.freeze({file_bytes:maxFile,identity_bytes:2**30,total_bytes:5*2**30})
+const legacyLimits=Object.freeze({...ceilings,file_bytes:100*2**20})
 export function checkedLimits(m,h){
-  const limits=h.file_limits===undefined?ceilings:h.file_limits
+  const limits=h.file_limits===undefined?legacyLimits:h.file_limits
   check(limits&&typeof limits==='object'&&!Array.isArray(limits)&&Object.keys(limits).length===3&&
     Object.keys(ceilings).every(k=>Object.hasOwn(limits,k)&&positive(limits[k])&&limits[k]<=ceilings[k])&&
     limits.file_bytes<=limits.identity_bytes&&limits.identity_bytes<=limits.total_bytes&&
@@ -185,7 +187,7 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
     check(author.credential_status==='active','historical_only')
     return checkProof(m,kind,item,entry)
   }
-  async function fetchRecords(kind,input={},archive=false){
+  async function fetchRecords(kind,input={},archive=false,onChunk){
     if(archive)check(['get','noteGet','list','history','info','fileList','download'].includes(kind),'history_not_deliverable')
     const x=structuredClone(input);check(!mutations.has(kind));argumentsFor(kind,x);const me=await preflight(kind,kind==='read'&&x.wait>0)
     if(managed(kind,x))check(me.management,'unsupported')
@@ -205,9 +207,9 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
     }
     let meta
     if(kind==='download'){
-      meta=(await fetchRecords('info',x,archive)).record.meta;check(meta.size<=16777216,'file_too_large')
+      meta=(await fetchRecords('info',x,archive)).record.meta;check(meta.size<=(onChunk?ceilings.file_bytes:16777216),'file_too_large')
     }
-    const {status,value:v,bytes}=await send(prepare(m,s.key_id,kind,x,s),{download:meta})
+    const {status,value:v,bytes,size,sha256}=await send(prepare(m,s.key_id,kind,x,s),{download:meta&&{...meta,onChunk}})
     if(status!==200)throw Error(channelErrors.get(`${status}:${v?.code}`)??'read_denied')
     switch(kind){
       case 'search':{
@@ -246,11 +248,13 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
         return {items,next:v.next,has_more:v.has_more}
       }
       case 'info':check(v.entry.id===x.id);return proof('file',v.entry)
-      case 'download':verifyFileEntity(meta,bytes);return {bytes,untrusted:true}
+      case 'download':
+        if(onChunk)return {size,sha256,untrusted:true}
+        verifyFileEntity(meta,bytes);return {bytes,untrusted:true}
       case 'channels':return channelResult(x,v,validMembership)
     }
   }
-  const read=(kind,input)=>fetchRecords(kind,input,false)
+  const read=(kind,input,onChunk)=>fetchRecords(kind,input,false,onChunk)
   const history=(kind,input)=>fetchRecords(kind,input,true)
   const file=id=>join(dir,sha(JSON.stringify(['v2-op',scope,m.migration_id,s.identity_id,s.key_id,id]))+'.json')
   const receipt=(kind,status,r,x)=>{
@@ -277,8 +281,8 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
       }
       Object.assign(x,channelIntent(x).change)
     }
-    const blob=kind==='file'?Buffer.from(bytes):undefined
-    if(blob)check(blob.length<=16777216,'file_too_large')
+    const blob=kind==='file'?(isUpload(bytes)?bytes:Buffer.from(bytes)):undefined
+    if(blob)check(blob.length<=maxFile,'file_too_large')
     if(kind==='note'&&x.operation==='restore'){
       const source=await read('noteGet',{key:x.key,version:x.source_version});check(!source.record.deleted&&same(source.record.value,x.value),'restore_mismatch')
     }
@@ -329,7 +333,7 @@ export function onlineClient({trusted,binding,local,privateKey,dir,onInboxStage}
     const q=prepare(m,s.key_id,kind,frame?parseBytes(frame.body):decision?{...x,...decisionFields}:x,s,id)
     if(frame){check(frame.body.equals(q.body));Object.assign(q.headers,frame.headers)}
     const subject={request_id:id,request_digest:q.echo.request_digest}
-    const display=kind==='channel'?channelIntent(x):kind==='file'?{file_name:x.name,audience:x.audience,size:blob.length,sha256:sha(blob,'hex')}:kind==='message'?{channel:x.channel,recipients:x.recipients,reply_to:x.reply_to}:kind==='note'?{channel_id:noteChannel,key:x.key,action:x.operation,if_version:x.if_version,...(x.source_version?{source_version:x.source_version}:{})}:x
+    const display=kind==='channel'?channelIntent(x):kind==='file'?{file_name:x.name,audience:x.audience,size:blob.length,sha256:parseBytes(frame.body).sha256}:kind==='message'?{channel:x.channel,recipients:x.recipients,reply_to:x.reply_to}:kind==='note'?{channel_id:noteChannel,key:x.key,action:x.operation,if_version:x.if_version,...(x.source_version?{source_version:x.source_version}:{})}:x
     const details={operation:kind,...subject,name:s.name,key_id:s.key_id,identity_id:s.identity_id,credential_version:s.credential_version,identity_version:me.identity_version,requested_scopes:[],...display}
     if(permit)check(kind==='message'&&targets.length===1,'permit_mismatch')
     if(permit&&x.reply_to!==null){

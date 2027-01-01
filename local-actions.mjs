@@ -2,7 +2,8 @@
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {join} from 'node:path'
-import {lstatSync,realpathSync,mkdirSync,openSync,closeSync,fsyncSync,writeFileSync,linkSync,unlinkSync} from 'node:fs'
+import {lstatSync,realpathSync,mkdirSync,openSync,closeSync,fsyncSync,linkSync,unlinkSync} from 'node:fs'
+import {open} from 'node:fs/promises'
 import {check,positive,sha,manifest} from './wire.mjs'
 import {activeBinding} from './activation.mjs'
 import {isScopeGrant} from './scope.mjs'
@@ -17,10 +18,6 @@ function directory(path,prior){
   return st
 }
 function flush(dir){const fd=openSync(dir,'r');try{fsyncSync(fd)}finally{closeSync(fd)}}
-function writeTemp(path,bytes){
-  const fd=openSync(path,'wx',0o600)
-  try{writeFileSync(fd,bytes);fsyncSync(fd)}finally{closeSync(fd)}
-}
 
 export function localActions({trusted,binding,local,dir,api}){
   const m=manifest(trusted),scope=binding.scope,root=directory(dir)
@@ -55,28 +52,37 @@ export function localActions({trusted,binding,local,dir,api}){
     check(info.verified===true&&info.record.id===id,'invalid_file')
     const {name,size,sha256}=info.record.meta
     check(typeof name==='string'&&name.length>0&&Number.isSafeInteger(size)&&size>=0&&/^[a-f0-9]{64}$/.test(sha256),'invalid_file')
-    check(size<=16*1024*1024,'file_too_large')
+    check(size<=2**30,'file_too_large')
     const target=join(downloads,id+'.bin')
     if(exists(downloads)){directory(downloads);check(!exists(target),'file_exists')}
     return consent('save',{file_name:name,file_id:id,size,sha256},async grant=>{
       const fresh=await api.read('info',{id});live(grant)
       check(fresh.verified===true&&same(info.record,fresh.record),'binding_changed')
-      const {bytes}=await api.read('download',{id});live(grant)
-      check(Buffer.isBuffer(bytes)&&bytes.length===size&&sha(bytes,'hex')===sha256,'invalid_file')
-      await checkActor(grant)
       if(!exists(downloads))mkdirSync(downloads,{mode:0o700})
       const stamp=directory(downloads),temp=join(downloads,'.'+randomUUID()+'.part')
       check(!exists(target),'file_exists')
-      writeTemp(temp,bytes)
-      const staged=lstatSync(temp)
+      const file=await open(temp,'wx',0o600)
+      let staged
+      function inspectTemp(){
+        directory(downloads,stamp);const st=lstatSync(temp)
+        check(st.isFile()&&st.ino===staged.ino&&st.dev===staged.dev&&realpathSync(temp)===temp,'unsafe_directory')
+        return st
+      }
       try{
-        live(grant);directory(downloads,stamp)
+        staged=await file.stat();live(grant);inspectTemp()
+        // Chunks are untrusted until exchange verifies the complete signed digest.
+        let written=0
+        const result=await api.read('download',{id},async chunk=>{
+          check(grant.guard(),'owner_proof_unavailable')
+          written+=chunk.length;check(written<=size,'invalid_file');await file.writeFile(chunk)
+        })
+        check(written===size&&result.size===size&&result.sha256===sha256,'invalid_file')
+        await file.sync();await checkActor(grant);live(grant)
+        const final=inspectTemp();check(final.nlink===1&&final.size===size,'invalid_file')
         // link(2) atomically refuses existing names, including symlinks.
         try{linkSync(temp,target)}catch(e){if(e.code==='EEXIST')throw Error('file_exists');throw e}
       }finally{
-        directory(downloads,stamp);const st=lstatSync(temp)
-        check(st.isFile()&&st.ino===staged.ino&&st.dev===staged.dev&&realpathSync(temp)===temp,'unsafe_directory')
-        unlinkSync(temp);flush(downloads)
+        try{if(staged){inspectTemp();unlinkSync(temp);flush(downloads)}}finally{await file.close()}
       }
       return {state:'saved',id,path:target,size,sha256}
     })
