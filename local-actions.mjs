@@ -1,8 +1,8 @@
-// Session-local v2 operations only. Never resolve a peer by display name or accept a destination path.
+// Never derive a local path from remote metadata. Only the owner can select a directory.
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
-import {join} from 'node:path'
-import {lstatSync,realpathSync,mkdirSync,openSync,closeSync,fsyncSync,linkSync,unlinkSync} from 'node:fs'
+import {join,isAbsolute,resolve} from 'node:path'
+import {constants,lstatSync,realpathSync,mkdirSync,openSync,closeSync,fsyncSync,linkSync,unlinkSync} from 'node:fs'
 import {open} from 'node:fs/promises'
 import {check,positive,sha,manifest} from './wire.mjs'
 import {activeBinding} from './activation.mjs'
@@ -18,6 +18,27 @@ function directory(path,prior){
   return st
 }
 function flush(dir){const fd=openSync(dir,'r');try{fsyncSync(fd)}finally{closeSync(fd)}}
+
+// Pin the existing directory for both publication and cleanup. Shared /tmp is
+// allowed only with sticky-bit protection. Other directories must be user owned.
+async function destination(path,perform){
+  check(process.platform==='linux'&&typeof path==='string'&&isAbsolute(path)&&resolve(path)===path&&
+    path!=='/'&&path.isWellFormed()&&!/[\p{Cc}\p{Cf}]/u.test(path),'unsafe_directory')
+  let folder
+  try{
+    check(realpathSync(path)===path,'unsafe_directory')
+    folder=await open(path,constants.O_DIRECTORY|constants.O_RDONLY|constants.O_NOFOLLOW)
+  }catch{throw Error('unsafe_directory')}
+  try{
+    const pinned=`/proc/self/fd/${folder.fd}`,stamp=await folder.stat()
+    function validate(){
+      const st=exists(path)
+      check(st?.isDirectory()&&st.dev===stamp.dev&&st.ino===stamp.ino&&realpathSync(pinned)===path&&realpathSync(path)===path&&
+        (path==='/tmp'?st.uid===0&&(st.mode&0o1000)!==0:st.uid===process.getuid()&&(st.mode&0o022)===0),'unsafe_directory')
+    }
+    validate();return await perform(pinned,validate)
+  }finally{await folder.close()}
+}
 
 export function localActions({trusted,binding,local,dir,api}){
   const m=manifest(trusted),scope=binding.scope,root=directory(dir)
@@ -46,30 +67,35 @@ export function localActions({trusted,binding,local,dir,api}){
       return await perform(grant)
     }finally{grant?.finish()}
   }
-  async function save(id){
+  async function save(id,save_dir){
     check(pathId(id),'invalid_file');live();check(api?.acceptsManifest?.(trusted)===true,'binding_changed')
     const info=await api.read('info',{id});live()
     check(info.verified===true&&info.record.id===id,'invalid_file')
     const {name,size,sha256}=info.record.meta
     check(typeof name==='string'&&name.length>0&&Number.isSafeInteger(size)&&size>=0&&/^[a-f0-9]{64}$/.test(sha256),'invalid_file')
     check(size<=2**30,'file_too_large')
-    const target=join(downloads,id+'.bin')
-    if(exists(downloads)){directory(downloads);check(!exists(target),'file_exists')}
-    return consent('save',{file_name:name,file_id:id,size,sha256},async grant=>{
+    const custom=save_dir!==undefined,folder=custom?save_dir:downloads
+    return consent('save',{file_name:name,file_id:id,size,sha256,...(custom?{save_dir}:{})},async grant=>{
       const fresh=await api.read('info',{id});live(grant)
       check(fresh.verified===true&&same(info.record,fresh.record),'binding_changed')
-      if(!exists(downloads))mkdirSync(downloads,{mode:0o700})
-      const stamp=directory(downloads),temp=join(downloads,'.'+randomUUID()+'.part')
+      if(!custom){
+        if(!exists(downloads))mkdirSync(downloads,{mode:0o700})
+        directory(downloads)
+      }
+      return destination(folder,(pinned,validate)=>writeVerified(pinned,validate,grant))
+    })
+    async function writeVerified(pinned,validate,grant){
+      const temp=join(pinned,'.'+randomUUID()+'.part'),target=join(pinned,id+'.bin')
       check(!exists(target),'file_exists')
       const file=await open(temp,'wx',0o600)
       let staged
       function inspectTemp(){
-        directory(downloads,stamp);const st=lstatSync(temp)
-        check(st.isFile()&&st.ino===staged.ino&&st.dev===staged.dev&&realpathSync(temp)===temp,'unsafe_directory')
+        const st=lstatSync(temp)
+        check(st.isFile()&&st.ino===staged.ino&&st.dev===staged.dev&&(st.mode&0o777)===0o600,'unsafe_directory')
         return st
       }
       try{
-        staged=await file.stat();live(grant);inspectTemp()
+        staged=await file.stat();live(grant);validate();inspectTemp()
         // Chunks are untrusted until exchange verifies the complete signed digest.
         let written=0
         const result=await api.read('download',{id},async chunk=>{
@@ -78,14 +104,14 @@ export function localActions({trusted,binding,local,dir,api}){
         })
         check(written===size&&result.size===size&&result.sha256===sha256,'invalid_file')
         await file.sync();await checkActor(grant);live(grant)
-        const final=inspectTemp();check(final.nlink===1&&final.size===size,'invalid_file')
+        validate();const final=inspectTemp();check(final.nlink===1&&final.size===size,'invalid_file')
         // link(2) atomically refuses existing names, including symlinks.
         try{linkSync(temp,target)}catch(e){if(e.code==='EEXIST')throw Error('file_exists');throw e}
       }finally{
-        try{if(staged){inspectTemp();unlinkSync(temp);flush(downloads)}}finally{await file.close()}
+        try{if(staged){inspectTemp();unlinkSync(temp);flush(pinned)}}finally{await file.close()}
       }
-      return {state:'saved',id,path:target,size,sha256}
-    })
+      return {state:'saved',id,path:join(folder,id+'.bin'),size,sha256}
+    }
   }
   return Object.freeze({save})
 }

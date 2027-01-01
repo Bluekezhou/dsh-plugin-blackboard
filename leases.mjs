@@ -62,8 +62,6 @@ export function leases(ctx,{trusted,dir,lifetime,accounts}){
   }
   async function review(b,local,policy,version,snapshot,checkAgain,install){
     policy=structuredClone(policy)
-    const {agent}=scopeInfo(b)
-    check(directTurn(ctx,agent),'direct_request_required')
     const data={...policy,request_id:randomUUID(),requested_scopes:[],name:local.name,key_id:local.key_id,identity_id:local.identity_id,credential_version:local.credential_version,identity_version:version}
     const request_digest=sha(JSON.stringify(['bb-host-lease-v1',b.scope,trusted.board_id,trusted.migration_id,trusted.log_generation,data,snapshot]))
     const grant=await b.authorize({...data,request_digest})

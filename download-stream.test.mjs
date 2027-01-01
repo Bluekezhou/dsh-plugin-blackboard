@@ -4,7 +4,7 @@ import {createServer} from 'node:http'
 import {Readable,pipeline} from 'node:stream'
 import {once} from 'node:events'
 import {generateKeyPairSync,randomUUID,createHash} from 'node:crypto'
-import {mkdtempSync,realpathSync,rmSync,readdirSync,statSync,createReadStream} from 'node:fs'
+import {mkdtempSync,realpathSync,rmSync,readdirSync,statSync,createReadStream,symlinkSync,mkdirSync,chmodSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {exchange,sha,routes} from './wire.mjs'
@@ -15,7 +15,7 @@ import {localActions} from './local-actions.mjs'
 // Loopback transport, genuine local scope/consent; no external board or credentials.
 test('streaming download: verify bytes, clean failed downloads and save exclusively',async t=>{
   const block=Buffer.alloc(2**20,42),hash=createHash('sha256')
-  const count=process.env.BB_TEST_GIB==='1'?1024:17
+  const count=process.env.BB_TEST_GIB==='1'?1024:100
   for(let i=0;i<count;i++)hash.update(block)
   const meta={name:'stream.bin',size:count*block.length,sha256:hash.digest('hex')}
   const server=createServer((req,res)=>{
@@ -55,4 +55,21 @@ test('streaming download: verify bytes, clean failed downloads and save exclusiv
   const actual=createHash('sha256');for await(const chunk of createReadStream(saved.path))actual.update(chunk)
   assert.equal(actual.digest('hex'),original.sha256);assert.deepEqual(readdirSync(folder),[fileId+'.bin'])
   await assert.rejects(actions.save(fileId),/file_exists/)
+  const dest=join(dir,'custom destination'),alias=join(dir,'alias')
+  mkdirSync(dest,{mode:0o700});symlinkSync(dest,alias)
+  for(const path of [alias,dest+'/../custom destination','relative',join(dir,'missing')])await assert.rejects(actions.save(fileId,path),/unsafe_directory|invalid_intent/)
+  chmodSync(dest,0o777);await assert.rejects(actions.save(fileId,dest),/unsafe_directory/);chmodSync(dest,0o700)
+  meta.name='../../not-a-local-path';meta.sha256='0'.repeat(64)
+  await assert.rejects(actions.save(fileId,dest),/download_mismatch/);assert.deepEqual(readdirSync(dest),[])
+  meta.sha256=original.sha256
+  const interrupted=localActions({trusted,binding,local,dir,api:{...api,read:async(kind,args,sink)=>{
+    if(kind==='info')return api.read(kind,args)
+    await sink(block);throw new Error('transfer_interrupted')
+  }}})
+  await assert.rejects(interrupted.save(fileId,dest),/transfer_interrupted/);assert.deepEqual(readdirSync(dest),[])
+  const result=await actions.save(fileId,dest);assert.equal(result.path,join(dest,fileId+'.bin'))
+  assert.equal(statSync(result.path).mode&0o777,0o600);assert.equal(statSync(result.path).size,100*2**20)
+  const hash2=createHash('sha256');for await(const chunk of createReadStream(result.path))hash2.update(chunk)
+  assert.equal(hash2.digest('hex'),original.sha256);await assert.rejects(actions.save(fileId,dest),/file_exists/)
+  assert.deepEqual(readdirSync(dest),[fileId+'.bin'])
 })

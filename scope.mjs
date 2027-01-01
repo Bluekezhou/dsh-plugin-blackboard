@@ -73,7 +73,7 @@ function project(input,seeded){
   const save=input?.operation==='save'
   const inboxFields=['channel_inbox','inbox_since','inbox_resume']
   const successorFields=['succession','inherit_files','predecessor_key_id','predecessor_credential_version']
-  if(!only(input,input?.operation==='activate'?[...core,...successorFields,...inboxFields]:input?.operation==='migration'?[...core,'source_snapshot_id','scope_digest',...inboxFields]:input?.operation==='channel'?[...core,'action','channel_id','change']:save?[...core,'file_id','file_name','size','sha256']:sub?subKeys:Object.hasOwn(handoffFields,input?.operation)?handoffFields[input.operation]:keys))deny('invalid_intent')
+  if(!only(input,input?.operation==='activate'?[...core,...successorFields,...inboxFields]:input?.operation==='migration'?[...core,'source_snapshot_id','scope_digest',...inboxFields]:input?.operation==='channel'?[...core,'action','channel_id','change']:save?[...core,'file_id','file_name','size','sha256','save_dir']:sub?subKeys:Object.hasOwn(handoffFields,input?.operation)?handoffFields[input.operation]:keys))deny('invalid_intent')
   const d=structuredClone(input)
   const {operation:op}=d
   if(!['prepare','create','succession','activate','migration','message','note','file','channel','propose','consent','subscribe','resume','ack','listen','save'].includes(op)||
@@ -86,6 +86,7 @@ function project(input,seeded){
     hashId(d.predecessor_key_id)&&d.predecessor_key_id!==d.key_id&&positive(d.predecessor_credential_version)&&
     d.credential_version===d.predecessor_credential_version+1))deny('invalid_intent')
   if(save){
+    if(Object.hasOwn(d,'save_dir')&&(!text(d.save_dir,4096)||!d.save_dir.startsWith('/')))deny('invalid_intent')
     if(!uuid(d.identity_id)||!positive(d.identity_version)||!positive(d.credential_version)||d.requested_scopes.length)deny('invalid_intent')
     if(save&&(!text(d.file_name)||!count(d.size)||!hex(d.sha256)||typeof d.file_id!=='string'||!/^[0-9a-f]{32}$/.test(d.file_id)))deny('invalid_intent')
     return freeze(d)
@@ -132,7 +133,7 @@ function trustFields(m){
 }
 export const isScopeGrant=grant=>issued.has(grant)&&grant.guard()
 
-export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business,precise){
+export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business,localOperation){
   const {agent,callId,rootCallId,signal:caller}=exec
   const profile=ctx.profileContext?.dir,session=agent?.session,h=session?.header,id=agent?.id,cut=session?.inheritedEventCount
   if(!text(profile,4096)||!text(id)||!h||!text(callId)||callId!==rootCallId||
@@ -163,9 +164,9 @@ export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business,precise)
     const checkBusiness=display.operation!=='message'&&!sensitive&&typeof business==='function'
     if(checkBusiness&&!business(display))deny('direct_request_required')
     // Ordinary handoff consent/proposal and non-succession rotations still need review.
-    const localRequest=typeof precise==='function'&&(['save','migration','succession'].includes(display.operation)||
+    const localRequest=typeof localOperation==='function'&&(['save','migration','succession'].includes(display.operation)||
       (display.operation==='activate'&&display.succession===true))
-    if(localRequest&&!precise(display))deny('explicit_target_required')
+    if(localRequest&&!localOperation(display))deny('invalid_intent')
     const review=display.operation!=='message'&&!checkBusiness&&!localRequest
     if(review&&typeof bridge?.confirm!=='function')deny()
     const ttl=display.operation==='consent'?Math.min(lifetimeMs,Date.parse(display.expires_at)-Date.now()):lifetimeMs
@@ -196,7 +197,7 @@ export function bindScope(ctx,exec,lifetime,readTrusted,bridge,business,precise)
     pending.add(agent)
     request.addEventListener('abort',finish,{once:true})
     try{
-      if(!review)return issue(request,()=>current()&&(!checkBusiness||business(display))&&(!localRequest||precise(display)))
+      if(!review)return issue(request,()=>current()&&(!checkBusiness||business(display))&&(!localRequest||localOperation(display)))
       const interrupted=Promise.withResolvers()
       request.addEventListener('abort',()=>interrupted.resolve(null),{once:true})
       const decision=Promise.resolve(bridge.confirm(agent,callId,intent,request,current))

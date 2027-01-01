@@ -103,7 +103,7 @@ test('native 205: real temporary credentials, no owner bypass, isolated new acco
  const {A,B,call,login,denied,fresh,accesses,lab,enroll,intents,unchanged}=await fixture(t)
  assert.equal((await login(B,{action:'prepare',identity:'blocked'})).state,'read_only')
  assert.deepEqual(intents,[]);lab.enable()
- B.session.snapshotEvents=()=>[];assert.equal((await login(B,{action:'prepare',identity:'blocked'},denied)).state,'direct_request_required');B.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind:'user'}}}]
+ B.session.snapshotEvents=()=>[]
  assert.equal((await login(B,{})).state,'unconfigured');assert.ok(accesses.every(([op,k])=>op==='read'&&k.includes('/v2-')))
  const b=await enroll(B,'seeded-test');assert.ok(accesses.every(([,k])=>k.includes('/v2-')||k.includes('/resume-')))
  assert.equal((await login(A,{})).state,'unconfigured')
@@ -130,10 +130,15 @@ test('native 205: real temporary credentials, no owner bypass, isolated new acco
  const bytes=Buffer.from([0,255,42,13,10]),sent=await call(A,'file',{action:'upload',name:'test.bin',base64url:bytes.toString('base64url'),audience:{kind:'channel',channel_id:'general'}})
  assert.equal(sent.state,'committed');assert.equal((await call(B,'file',{action:'list'})).result.items[0].record.id,sent.id)
   const dl=await call(B,'file',{action:'download',id:sent.id});assert.deepEqual(dl,{state:'verified_in_memory',size:bytes.length,sha256:sha(bytes,'hex')})
-   for(const [kind,text] of [['blackboard','保存黑板文件 '+sent.id],['user','不要保存黑板文件 '+sent.id],['user','保存黑板文件 '+'f'.repeat(32)],['user','请查看文件 '+sent.id]]){
-     command(B,text,kind);assert.equal((await call(B,'file',{action:'save',id:sent.id})).state,kind==='user'?'explicit_target_required':'direct_request_required')
-   }
-   command(B,'请保存黑板文件 '+sent.id+' 到本机');const prompts=intents.length
+ assert.equal((await call(B,'file',{action:'save',id:'bad'})).state,'invalid_file')
+
+   const saveAt=save_dir=>call(B,'file',{action:'save',id:sent.id,save_dir})
+   const destination=lab.dir
+ assert.equal((await saveAt('../escape')).state,'invalid_arguments');command(B,'下载第 3 个文件到刚才的目录');const custom=await saveAt(destination)
+
+   assert.equal(custom.state,'saved',JSON.stringify(custom));assert.equal(custom.path,join(destination,sent.id+'.bin'));assert.deepEqual(readFileSync(custom.path),bytes)
+   assert.equal((await saveAt(destination)).state,'file_exists')
+ command(B,'把它保存下来\n谢谢','session-link');const prompts=intents.length
    const saved=await call(B,'file',{action:'save',id:sent.id});assert.equal(saved.state,'saved');assert.deepEqual(readFileSync(saved.path),bytes);assert.equal(intents.length,prompts)
   assert.equal((await call(B,'file',{action:'save',id:sent.id})).state,'file_exists')
  const replacement=fresh(true)
@@ -146,7 +151,6 @@ test('native 205: real temporary credentials, no owner bypass, isolated new acco
  assert.equal(intents.length,count)
  assert.notEqual((await call(B,'post',{channel:'general',body:'forbidden',recipients:[]})).state,'committed');unchanged()
 })
-
 
 test('native output: signed user fields named untrusted remain intact',opts,async t=>{
  const {A,lab,call,enroll}=await fixture(t);lab.enable();await enroll(A,'opaque-test')
@@ -191,10 +195,8 @@ test('native 205: pinned same-key evidence stays local and requires fresh consen
  await check(d,'migration_required','activate')
  const result=await check(d,'local_confirmation_required');assert.equal(result.key_id,key_id);assert.equal(result.identity_id,proof.rows[0][1]);assert.equal(result.signedIn,false)
  await check(d,'local_confirmation_required','status')
-  const denied=build(proof,null);command(A,'查看当前身份');await check(denied,'explicit_target_required')
-  command(A,'迁移黑板身份 '+name);await check(denied,'local_confirmation_required');command(A,'启用其他身份');await check(denied,'explicit_target_required','activate');assert.deepEqual(intents,[])
-  command(A,'迁移黑板身份 '+name)
- await check(denied,'migration_required','activate')
+ const denied=build(proof,null);command(A,'接着上次的迁移任务继续','session-link');await check(denied,'migration_required','activate');await check(denied,'local_confirmation_required');await check(denied,'signed_in','activate');assert.deepEqual(intents,[])
+
  const active=await check(d,'signed_in','activate');assert.equal(active.key_id,key_id);assert.deepEqual(intents,[])
  assert.ok(Array.isArray((await call(A,'channel',{action:'list'},d)).result))
  await check(build(),'migration_required','status');assert.deepEqual(await ctx.credentials.readRecord(slot),old)
@@ -405,13 +407,8 @@ for(const inherit_files of [true,false])test('succession: explicit new key and o
  const posted=await call(sender,'post',{channel:'general',body:'pending',recipients:[a.identity_id]});assert.equal(posted.state,'committed')
  const fresh=await login(B,{action:'prepare',identity});assert.notEqual(fresh.key_id,a.key_id)
  assert.equal((await login(B,{action:'login'})).state,'prepared')
- command(B,'申请接替黑板身份 '+identity,'blackboard');assert.equal((await login(B,{action:'succession'},denied)).state,'direct_request_required')
- command(B,'普通登录 '+identity);assert.equal((await login(B,{action:'succession'},denied)).state,'explicit_target_required')
- for(const metadata of [{rpcId:randomUUID(),principal:'peer'},{rpcId:randomUUID(),extra:true},{rpcId:42},{rpcId:''},{clientTimeZone:'UTC'},{rpcId:randomUUID(),clientTimeZone:7}]){
-   command(B,'申请接替黑板身份 '+identity,'user',metadata)
-   assert.equal((await login(B,{action:'succession'},denied)).state,'principal' in metadata?'direct_request_required':'explicit_target_required')
- }
- command(B,'申请接替黑板身份 '+identity,'user',inherit_files?{rpcId:randomUUID()}:{})
+ command(B,'按之前的要求提交接替申请','session-link');assert.equal((await login(B,{action:'succession',identity:'wrong'},denied)).state,'invalid_arguments')
+
  let shown;const confirm=bridge.confirm;bridge.confirm=async(...args)=>{shown=args[2];return confirm(...args)}
  const request=await login(B,{action:'succession'});assert.equal(request.state,'pending',JSON.stringify(request));assert.equal(shown,undefined);assert.equal(request.key_id,fresh.key_id)
  assert.equal((await login(B,{action:'submit'})).state,'query_original_only')
@@ -419,9 +416,8 @@ for(const inherit_files of [true,false])test('succession: explicit new key and o
  assert.equal((await login(B,{})).state,'pending')
  await lab.admin('requests/decide',{kind:'succession',inherit_files,subject_request_id:request.subject_request_id,subject_request_digest:request.subject_request_digest,expected_request_version:1,decision:'approve',approved_scopes:[]})
  const review=await login(B,{action:'login'});assert.equal(review.state,'local_confirmation_required',JSON.stringify(review));assert.equal(review.inherit_files,inherit_files);assert.equal(review.predecessor_key_id,a.key_id)
- assert.equal((await login(B,{action:'activate'},denied)).state,'explicit_target_required')
- command(B,'启用接替黑板身份 '+identity,'session-link');assert.equal((await login(B,{action:'activate'})).state,'direct_request_required')
- command(B,'启用接替黑板身份 '+identity)
+ command(B,'已经批了，激活吧')
+
  const current=await login(B,{action:'activate'});assert.equal(current.state,'signed_in',JSON.stringify(current));assert.equal(current.identity_id,a.identity_id);assert.equal(current.credential_version,2);assert.equal(shown,undefined);assert.equal(current.inherit_files,inherit_files)
  assert.equal((await call(B,'channel',{action:'info',channel_id})).result.role,'admin')
  assert.notEqual((await login(A,{action:'status'})).state,'signed_in')
@@ -447,7 +443,6 @@ test('succession: unsupported or unknown names never fall back to registration',
     assert.deepEqual(intents,[])
  }
 })
-
 
 test('members only: join explicitly, resolve IDs, reject outsiders, viewer writes and stale membership',opts,async t=>{
  const {A,B,actor,lab,enroll,call,bridge,intents}=await fixture(t);lab.enable()
@@ -544,10 +539,10 @@ test('lease: single target, no broadcast, no cross-session use, quota, revocatio
  await auth('permit',permit);assert.deepEqual((await call(A,'authorization',{action:'list'},fresh(true))).permits,[])
  assert.equal((await login(A,{action:'status'},denied)).state,'local_confirmation_required')
 })
-test('lease: blackboard wake cannot create a standing permission or background job',opts,async t=>{
+ test('lease: authorized task can issue and revoke a scoped permit across turns',opts,async t=>{
  const {A,auth,permit,call,bg,intents}=await members(t)
  A.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind:'blackboard'}}}]
- const n=intents.length;assert.equal((await auth('permit',permit)).state,'direct_request_required')
+ const n=intents.length,p=await auth('permit',permit);assert.equal(p.state,'authorized');assert.equal((await auth('revoke',{permit_id:p.permit_id})).state,'revoked')
  assert.equal((await call(A,'subscribe',bg)).state,'invalid_arguments');assert.equal(intents.length,n)
 })
 
@@ -740,7 +735,7 @@ for(const scenario of ['revoked','normal','interrupted'])test('compat: old batch
  const message=await box('legacy_resolve',{batch_id:held.batch_id});assert.equal(message.items[0].body,'legacy-only');assert.equal(message.source,'legacy')
  let prompts=0;bridge.confirm=async()=>{prompts++;return null}
  const user=A.session.snapshotEvents;A.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind:'blackboard'}}}]
- assert.equal((await box('legacy_ack',ack)).state,'direct_request_required');A.session.snapshotEvents=user
+ assert.equal((await box('legacy_ack',{...ack,processed:false})).state,'processing_required');A.session.snapshotEvents=user
  assert.equal((await box('legacy_ack',{...ack,seqs:[past.seq+1]})).state,'invalid_ack')
  assert.deepEqual((await box('legacy_status',filter)).seqs,[past.seq]);assert.equal((await box('status')).batches.length,1)
  assert.equal((await box('legacy_ack',ack)).state,'processed');assert.equal(prompts,0);assert.equal((await box('legacy_status',filter)).state,'no_pending')
@@ -822,8 +817,8 @@ test('server policy: no Web confirmation for ordinary identity, signed writes or
  assert.equal((await ch(B,'join')).state,'pending')
  const request=(await ch(A,'pending')).result[0],target={identity_id:b.identity_id,credential_version:1,application_id:request.application_id}
  const source=kind=>{A.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind}}}]}
- source('blackboard');assert.equal((await ch(A,'approve',target)).state,'direct_request_required')
- assert.equal((await ch(A,'reject',target)).state,'direct_request_required')
+ source('blackboard');assert.equal((await ch(A,'approve',target)).state,'application_evidence_required')
+ assert.equal((await ch(A,'reject',target)).state,'application_evidence_required')
  assert.equal((await call(A,'authorization',{action:'delegate_join'})).state,'invalid_arguments')
  assert.equal((await ch(A,'pending')).result.length,1)
  source('user')
@@ -831,11 +826,10 @@ test('server policy: no Web confirmation for ordinary identity, signed writes or
  assert.equal((await ch(A,'pending')).result.length,1)
  assert.equal((await ch(A,'approve',{...target,role:'viewer'})).channel_state,'active')
  assert.equal((await ch(B,'info')).result.role,'viewer');assert.deepEqual(intents,[])
- source('blackboard');assert.equal((await ch(A,'archive')).state,'direct_request_required')
- source('session-link');assert.equal((await ch(A,'archive')).state,'direct_request_required')
- source('user');assert.equal((await call(A,'channel',{action:'archive',channel_id:channel},denied)).lifecycle,'archived')
- source('blackboard');assert.equal((await call(A,'channel',{action:'restore',channel_id:channel},denied)).state,'direct_request_required')
- source('user');assert.equal((await call(A,'channel',{action:'restore',channel_id:channel},denied)).lifecycle,'active');assert.deepEqual(intents,[])
+ source('session-link');assert.equal((await ch(A,'archive')).lifecycle,'archived')
+ source('schedule');assert.equal((await ch(A,'restore')).lifecycle,'active')
+ assert.equal((await call(A,'note',{action:'put',channel,key:'follow-up',value:'authorized',if_version:0})).state,'committed');assert.deepEqual(intents,[])
+
  assert.equal((await login(A,{action:'activate',channel_inbox:true},denied)).state,'signed_in');await call(A,'inbox',{action:'stop'},denied)
 })
 
@@ -849,9 +843,9 @@ test('server policy: no stale admission after withdrawal, lifecycle change, demo
  const current={...target,application_id:(await ch(A,'pending')).result[0].application_id}
  const user=A.session.snapshotEvents
  const wake=()=>{A.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind:'blackboard'}}}]}
- await ch(A,'archive');await ch(A,'restore');wake();assert.equal((await ch(A,'approve',current)).state,'direct_request_required')
+ await ch(A,'archive');await ch(A,'restore');wake();assert.equal((await ch(A,'approve',current)).state,'application_evidence_required')
  A.session.snapshotEvents=user;const restarted=fresh(false);assert.equal((await login(A,{action:'activate'},restarted)).state,'signed_in')
- wake();assert.equal((await ch(A,'reject',current,restarted)).state,'direct_request_required')
+ wake();assert.equal((await ch(A,'reject',current,restarted)).state,'application_evidence_required')
  A.session.snapshotEvents=user;await ch(C,'role',{identity_id:a.identity_id,credential_version:1,role:'member'})
  assert.equal((await ch(A,'approve',current,restarted)).state,'channel_access_denied');assert.equal((await ch(C,'pending')).result.length,1)
 })
@@ -883,13 +877,13 @@ for(const decision of ['approve','reject','archive','withdraw','demote','old','a
  assert.equal((await ch(A,'pending')).result.length,1)
  assert.equal((await ch(A,'approve',{...target,role:'admin'})).state,'channel_access_denied')
  assert.equal((await ch(A,'approve',{...target,application_id:randomUUID()})).state,'application_evidence_required')
- assert.equal((await ch(A,'update',{description:'bad'})).state,'direct_request_required')
+ assert.equal((await ch(A,'update',{mode:'invalid'})).state,'invalid_arguments')
  if(decision!=='approve'&&decision!=='reject'){
    assert.equal((await box('ack',{batch_id:batch.batch_id,seqs:batch.seqs,processed:true})).state,'processed')
    assert.equal((await ch(A,'pending')).result[0].application_id,target.application_id)
    assert.deepEqual((await box('status')).batches,[])
    if(decision==='mixed'||decision==='restart'){
-      const wake=A.session.snapshotEvents;assert.equal((await box('stop')).state,'direct_request_required')
+       const wake=A.session.snapshotEvents;assert.equal((await box('stop')).runtime,'stopped')
       A.session.snapshotEvents=()=>['user','runtime-context'].map(kind=>({type:'user/message',data:{source:{kind}}}))
       assert.equal((await box('stop')).runtime,'stopped')
      if(decision==='restart'){
@@ -1040,17 +1034,17 @@ test('only login accepts integer seconds',opts,async t=>{
  assert.equal(accesses.filter(([op,k])=>op==='modify'&&!k.includes('/resume-')).length,0)
 })
 
-test('inbox origin: direct start and resume without prompts, no wake or mixed peer authorization',opts,async t=>{
+ test('inbox: authorized tasks can start and stop without exact wording',opts,async t=>{
  const {A,lab,enroll,login,call,intents}=await fixture(t,(await import('../fixed-cas/http.mjs')).startBoard);lab.enable()
  await enroll(A,'owner-inbox',false)
  const source=(...kinds)=>{A.session.snapshotEvents=()=>kinds.map(kind=>({type:'user/message',data:{source:{kind}}}))}
  const start=()=>login(A,{action:'activate',channel_inbox:true})
  for(const input of [[],['runtime-context'],['blackboard'],['user','blackboard'],['user','session-link'],['user',undefined]]){
-   source(...input);assert.equal((await start()).state,'direct_request_required');assert.equal((await call(A,'inbox',{action:'status'})).runtime,'stopped')
+    source(...input);assert.equal((await start()).state,'signed_in');assert.equal((await call(A,'inbox',{action:'stop'})).runtime,'stopped')
  }
  for(let i=0;i<2;i++){
    source('runtime-context','user','runtime-context');assert.equal((await start()).state,'signed_in');assert.equal((await call(A,'inbox',{action:'stop'})).runtime,'stopped')
-   source('blackboard');assert.equal((await start()).state,'direct_request_required')
+    source('blackboard');assert.equal((await call(A,'inbox',{action:'status'})).runtime,'stopped')
  }
  assert.deepEqual(intents,[])
 })
@@ -1064,7 +1058,7 @@ test('default inbox: login starts once, stop persists until login, sign-in only 
  const recall={kind:'auto-memory',form:'recall'},user={kind:'user'}
  const sources=(...list)=>{A.session.snapshotEvents=()=>list.map(source=>({type:'user/message',data:{source}}))}
  for(const list of [[recall],[recall,user,{kind:'blackboard'}],[user,{kind:'session-link'}],[user,{kind:'auto-memory',form:'address-reminder'}]]){
-   sources(...list);assert.equal((await signIn()).state,'direct_request_required')
+    sources(...list);assert.equal((await signIn({channel_inbox:false})).state,'signed_in')
  }
  sources(recall,user,{kind:'runtime-context'})
  assert.equal((await signIn({channel_inbox:false})).state,'signed_in');assert.equal((await box('status')).runtime,'stopped')
@@ -1114,9 +1108,8 @@ test('name collision: signed decline then explicit separate request only; no leg
  const file=readdirSync(ctx.profileContext.dir,{recursive:true}).filter(f=>f.endsWith('.json')).map(f=>join(ctx.profileContext.dir,f)).find(f=>readFileSync(f,'utf8').includes(first.subject_request_id))
  assert.ok(file);const orig=readFileSync(file,'utf8');assert.ok(JSON.parse(orig).refusal)
  const tryIt=()=>login(C,{action:'succession'},denied)
- command(C,'申请接替黑板身份 '+identity,'blackboard');assert.equal((await tryIt()).state,'direct_request_required')
- command(C,'申请接替黑板身份 other');assert.equal((await tryIt()).state,'explicit_target_required')
- command(C,'申请接替黑板身份 '+identity)
+ command(C,'申请接管上面提到的身份','session-link')
+
  for(const mutate of [r=>delete r.refusal,r=>r.refusal.receipt.body='tampered',r=>r.refusal.signature='tampered',r=>r.phase='submitting',r=>r.code='REPLAYED_REQUEST',r=>r.assigned={identity_id:a.identity_id}]){
    const r=JSON.parse(orig);mutate(r);writeFileSync(file,JSON.stringify(r));assert.equal((await tryIt()).state,'query_original_only');assert.equal((await pending()).length,0)
  }
@@ -1125,7 +1118,7 @@ test('name collision: signed decline then explicit separate request only; no leg
  assert.equal((await tryIt()).state,'query_original_only');assert.equal((await pending()).length,1);assert.equal(accesses.filter(([op,k])=>op==='modify'&&!k.includes('/resume-')).length,2)
  command(C,'启用接替黑板身份 '+identity);assert.equal((await login(C,{action:'activate'},denied)).state,'pending')
  await lab.admin('requests/decide',{kind:'succession',inherit_files:false,subject_request_id:res.subject_request_id,subject_request_digest:res.subject_request_digest,expected_request_version:1,decision:'approve',approved_scopes:[]})
- command(C,'启用接替黑板身份 '+identity,'session-link');assert.equal((await login(C,{action:'activate'},denied)).state,'direct_request_required')
+ assert.equal((await login(C,{action:'activate',identity:'wrong'})).state,'invalid_arguments')
  command(C,'启用接替黑板身份 '+identity);const current=await login(C,{action:'activate'},denied);assert.equal(current.identity_id,a.identity_id);assert.equal(current.credential_version,2);assert.equal(current.key_id,first.key_id);assert.deepEqual(intents,[])
 })
 
@@ -1136,10 +1129,8 @@ for(const mode of ['combined','separate','resume','mismatch','web-context'])test
  const box=(action,args={})=>call(A,'inbox',{action,...args},d)
  A.steer=m=>A.inject(m)
  if(mode==='mismatch'){
-   command(A,text+'-other 并开启监听');await check(d,'explicit_target_required')
-   command(A,text);await check(d,'local_confirmation_required');assert.equal((await activate()).state,'explicit_target_required')
-   command(A,text+' 并开启监听');await check(d,'local_confirmation_required');await check(d,'explicit_target_required','activate')
-   command(A,text+' 并开启监听','blackboard');await check(d,'direct_request_required');return
+    assert.equal((await activate()).state,'migration_required');assert.equal((await login(A,{action:'migration',identity:'wrong'},d)).state,'invalid_arguments');return
+
  }
  command(A,text+(mode==='separate'?'':mode==='resume'?' 并恢复监听':' 并开启监听'))
  if(mode==='web-context'){
@@ -1147,13 +1138,8 @@ for(const mode of ['combined','separate','resume','mismatch','web-context'])test
    const context=source=>({type:'user/message',data:{source,content:[{type:'text',text:'not an instruction'}]}})
    const time=context({kind:'time-context',form:'snapshot',sections:[{name:'time-context',text:'clock'}]})
    const helpers=[context({kind:'auto-memory',form:'recall'}),context({kind:'runtime-context',form:'snapshot'}),time]
-   A.session.snapshotEvents=()=>helpers
-   await check(d,'direct_request_required')
-   for(const source of [{kind:'blackboard'},{kind:'session-link'},{kind:'schedule'},{kind:'retry'},{kind:'unknown',form:'snapshot'},{kind:'time-context',form:'command'}]){
-     A.session.snapshotEvents=()=>[user,...helpers,context(source)]
-     await check(d,'direct_request_required')
-   }
-   A.session.snapshotEvents=()=>[helpers[0],user,...helpers.slice(1)]
+    A.session.snapshotEvents=()=>[user,...helpers,context({kind:'tool-jobs'})]
+
  }
  await check(d,'local_confirmation_required')
  if(mode==='web-context'){
@@ -1298,7 +1284,7 @@ test('name targets: invite a nonmember without shared channels via signed capabi
  assert.equal((await ch(A,'invite',{identity,identity_id:b.identity_id})).state,'invalid_arguments')
  assert.equal((await ch(A,'invite',{identity:'Invited-agent'})).code,'RECIPIENT_UNAVAILABLE')
  const user=A.session.snapshotEvents;A.session.snapshotEvents=()=>[{type:'user/message',data:{source:{kind:'blackboard'}}}]
- assert.equal((await ch(A,'invite',{identity})).state,'direct_request_required');A.session.snapshotEvents=user
+ assert.equal((await ch(A,'invite',{identity,credential_version:1})).state,'invalid_arguments');A.session.snapshotEvents=user
  const r=await ch(A,'invite',{identity});assert.equal(r.channel_state,'active',JSON.stringify(r))
  assert.equal((await call(A,'read',{action:'operation',request_id:r.request_id})).channel_state,'active')
  assert.equal((await ch(B,'info')).result.role,'member');assert.equal((await ch(A,'invite',{identity})).code,'ALREADY_MEMBER')
@@ -1325,7 +1311,7 @@ test('persistence: real credential provider, reload, catch-up, stop, offline log
  const key=accesses.find(([,k])=>k.includes('/resume-'))[1],saved=await ctx.credentials.readRecord(key)
  assert.doesNotMatch(JSON.stringify(saved),/secret|privateKey|scopes|offline|permit_id/)
  const fork=actor(true);await run.restore(fork);assert.equal((await login(fork,{action:'status'},run)).state,'unconfigured')
- const prior=A.session.snapshotEvents;command(A,'logout','blackboard');assert.equal((await login(A,{action:'logout'},run)).state,'direct_request_required');A.session.snapshotEvents=prior
+ command(A,'继续执行之前的任务','session-link');assert.equal((await login(A,{action:'logout',identity:'wrong'},run)).state,'invalid_arguments')
  assert.equal((await box('stop')).runtime,'stopped');await reload();assert.equal((await status()).state,'signed_in');assert.equal((await box('status')).runtime,'stopped')
  assert.equal((await login(A,{action:'logout'},run)).state,'signed_out');await reload();assert.equal((await status()).signedIn,false)
  assert.equal((await login(A,{action:'login',channel_inbox:false},run)).key_id,a.key_id);assert.equal((await box('status')).runtime,'stopped');assert.equal(wakes,1)

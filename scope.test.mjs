@@ -22,6 +22,24 @@ function fixture(){
   return {m,d,bind,host,exec,life,caller,stream,agent,session,bridge,captured}
 }
 const denied={code:'owner_proof_unavailable'}
+test('agent uploads: operator opt-in tolerates job notices, only for signed file writes',async()=>{
+  const {uploadPolicy}=await import('./native.mjs')
+  const x=fixture(),events=[{type:'user/message',data:{source:{kind:'user'}}}]
+  x.host.agents.turnBoundaryOf=()=>({openTurnStartSeq:1})
+  x.session.snapshotEvents=()=>events
+  const policy=(enabled,name='blackboard_file',action='upload')=>uploadPolicy(x.host,x.agent,enabled,name,action)
+  const file={...x.d,operation:'file',identity_id:randomUUID(),identity_version:1,credential_version:1,file_name:'demo.bin',size:5,sha256:sha('bytes','hex'),audience:{kind:'channel',channel_id:'general'}}
+  assert.ok(policy(false)(file))
+  events.push({type:'user/message',data:{source:{kind:'tool-jobs',form:'notice',summary:'finished'}}})
+  for(const enabled of [false,undefined,'true',1])assert.equal(policy(enabled)(file),false)
+  for(const [name,action] of [['blackboard_file','save'],['blackboard_login','login'],['blackboard_channel','join'],['blackboard_note','put']])assert.equal(policy(true,name,action),null)
+  const b=bindScope(x.host,x.exec,x.life.signal,()=>x.m,null,policy(true))
+  await assert.rejects(b.authorize(x.d),/direct_request_required/)
+  const grant=await b.authorize(file)
+  assert.equal(x.captured.length,0);assert.equal(grant.sha256,file.sha256)
+  assert.ok(grant.consume());assert.ok(!grant.consume());x.life.abort();assert.ok(!grant.guard())
+  events.length=0;assert.ok(policy(true)(file));assert.ok(!policy(false)(file))
+})
 test('scope: owner-stream result bound to one short-lived intent; frozen details, single use',async()=>{
  const x=fixture(),s=x.bind(),details=x.d
  const grant=await s.authorize(details)
