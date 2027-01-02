@@ -212,7 +212,7 @@ export function createNative(ctx,{admission,bridge,lifetime,legacyProvider,allow
           try{return {...r,capabilities,inbox:unified.start(b,local,privateKey)}}
           catch(e){await accounts.disable(b);throw e}
         }
-        return {...r,capabilities,...((action??'status')==='status'&&bridge?.status?{owner_bridge:bridge.status(exec.agent)}:{})}
+        return {...r,capabilities}
       }
       if(mode!=='ready')return deny(mode)
       const {local,privateKey}=await accounts.session(b);live()

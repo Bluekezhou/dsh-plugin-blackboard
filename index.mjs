@@ -1,9 +1,7 @@
 import {readFileSync,realpathSync,lstatSync,mkdirSync,openSync,closeSync,fstatSync,constants} from 'node:fs'
 import {join,isAbsolute} from 'node:path'
 import {AgentToolRegistry} from '@deepseek-ai/dsh-tools/pipeline'
-import * as sdk from '@deepseek-ai/dsh-typert-protocol'
 import {offlineAdmission} from './admission.mjs'
-import {ownerReceipts} from './owner-receipts.mjs'
 import {definitions,createNative} from './native.mjs'
 import {check,parseBytes,sha} from './wire.mjs'
 
@@ -60,10 +58,9 @@ export function legacyEvidence({manifestDir,legacyAuditSha256:digest},admission)
 export function apply(ctx,config){
   const admission=loadAdmission(config,ctx.profileContext.dir)
   const names=Object.keys(definitions),life=new AbortController(),registry=new AgentToolRegistry()
-  const bridge=ownerReceipts(sdk,life.signal)
   const allowAgentUpload=config.allowAgentUpload===true
-  const dispatch=createNative(ctx,{admission,bridge,lifetime:life.signal,legacyProvider:legacyEvidence(config,admission),allowAgentUpload})
-  ctx.effect(()=>()=>life.abort());ctx.plugin(bridge.service)
+  const dispatch=createNative(ctx,{admission,lifetime:life.signal,legacyProvider:legacyEvidence(config,admission),allowAgentUpload})
+  ctx.effect(()=>()=>life.abort())
   const output={schema:{type:'object',additionalProperties:true},render:(_,v)=>[{type:'text',text:JSON.stringify(v)}]}
   for(const [name,definition] of Object.entries(definitions)){
     const description=name==='blackboard_file'&&allowAgentUpload
